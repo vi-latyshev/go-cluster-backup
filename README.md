@@ -45,7 +45,7 @@ Type names are exactly as written in the configuration.
 | Type | Purpose |
 |---|---|
 | `zstd` | streaming zstd compression |
-| `age` | streaming age encryption (sealing) |
+| `age` | streaming post-quantum age encryption (sealing) |
 
 ### Storages
 
@@ -133,7 +133,7 @@ kubectl -n backup logs -f "job/$job"
 | Kubernetes | ≥ 1.31 |
 | Helm | ≥ 3.8 (OCI registry) |
 | Platforms | `linux/amd64`, `linux/arm64` |
-| PostgreSQL client | 15–18, exact major: the image ships `pg_dump`/`pg_dumpall`/`pg_restore`/`psql` for each; a client of another major than the server is refused |
+| PostgreSQL client | 17–19, exact major: the image ships `pg_dump`/`pg_dumpall`/`pg_restore`/`psql` for each; a client of another major than the server is refused |
 | S3 storage class | any token the endpoint accepts (`STANDARD`, `COLD`, `ICE`, `SINGLE`, …), or empty for the bucket default; run manifests are always `STANDARD` |
 | File volumes | local/hostPath PersistentVolumes on the Job's node; an unprovable or wrong node fails the affected artifact |
 | `k3s_state` | single node; sqlite/kine datastore, not embedded etcd |

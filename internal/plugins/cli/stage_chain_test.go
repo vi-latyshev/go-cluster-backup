@@ -28,7 +28,7 @@ func TestStageChainRoundTrip(t *testing.T) {
 	staged := filepath.Join(dir, "staged")
 	root := filepath.Join(dir, "exchange")
 
-	identity, err := age.GenerateX25519Identity()
+	identity, err := age.GenerateHybridIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}

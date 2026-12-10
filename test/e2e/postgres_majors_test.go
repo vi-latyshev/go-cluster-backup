@@ -11,7 +11,7 @@ import (
 )
 
 // TestPostgresMajors is scenario h: the shipped image, holding PostgreSQL
-// clients 15–18, backs up a real PostgreSQL 15 and then a real PostgreSQL 17
+// clients 17–19, backs up a real PostgreSQL 17 and then a real PostgreSQL 19
 // server — dump, probed verify and a side-by-side database restore — and the
 // raw globals artifact is fetched back and applied by the documented operator
 // procedure against a throwaway matching-major target, with roles, membership,
@@ -28,7 +28,7 @@ func TestPostgresMajors(t *testing.T) {
 
 	e.installNamespace(t, ns)
 	e.installStorage(t, ns)
-	identity, err := age.GenerateX25519Identity()
+	identity, err := age.GenerateHybridIdentity()
 	if err != nil {
 		t.Fatalf("generate the age identity: %v", err)
 	}
@@ -46,14 +46,15 @@ func TestPostgresMajors(t *testing.T) {
 	e.helm(t, e.helmArgs(ns, files["config.yaml"], files["values.yaml"])...)
 
 	for _, tc := range []struct {
-		name  string
-		image string
+		name      string
+		image     string
+		wantMajor int
 	}{
-		{"pg15", imagePostgres15},
-		{"pg17", imagePostgres17},
+		{"pg17", imagePostgres17, 17},
+		{"pg19", imagePostgres19, 19},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e.runPostgresMajor(t, ns, fullname, tc.name, tc.image)
+			e.runPostgresMajor(t, ns, fullname, tc.name, tc.image, tc.wantMajor)
 		})
 	}
 }
@@ -61,7 +62,7 @@ func TestPostgresMajors(t *testing.T) {
 // runPostgresMajor drives one server major through the whole path. The source
 // server is deleted before the restore target starts, so the scenario never
 // holds two extra PostgreSQL pods.
-func (e *Env) runPostgresMajor(t *testing.T, ns, fullname, major, image string) {
+func (e *Env) runPostgresMajor(t *testing.T, ns, fullname, major, image string, wantMajor int) {
 	t.Helper()
 	config := "/etc/go-cluster-backup/config.yaml"
 	// A failed subtest must not leak its server into the next major.
@@ -72,6 +73,13 @@ func (e *Env) runPostgresMajor(t *testing.T, ns, fullname, major, image string) 
 
 	t.Logf("postgres %s: source server", major)
 	e.deployPGServer(t, ns, "pg-source", image, "app_admin")
+	// server_version_num is major*10000 + minor*100 + patch; a duplicated or
+	// retagged image would otherwise run the wrong major under a green name.
+	num := e.psqlIn(t, ns, "deploy/pg-source", "app_admin", "postgres", "show server_version_num")
+	var got int
+	if _, err := fmt.Sscanf(num, "%d", &got); err != nil || got/10000 != wantMajor {
+		t.Fatalf("postgres %s source reports server_version_num %q, want major %d", major, num, wantMajor)
+	}
 	e.seedMajorSource(t, ns)
 
 	job := "pg-" + major + "-run-" + timestamp()
@@ -116,35 +124,58 @@ func (e *Env) runPostgresMajor(t *testing.T, ns, fullname, major, image string) 
 	out, restoreErr := e.exec(globals, "kubectl", "exec", "-i", "-n", ns, "deploy/pg-target", "--",
 		"env", "PGPASSWORD=e2e-postgres-password", "psql", "-X", "-v", "ON_ERROR_STOP=1",
 		"-h", "127.0.0.1", "-U", "bootstrap", "-d", "postgres", "-f", "-")
-	if restoreErr != nil {
-		// PostgreSQL 16+ pg_dumpall records the historical grantor: the
-		// membership is emitted with GRANTED BY app_admin, and a bootstrap admin
-		// executing it directly is refused. This is the documented reviewed
-		// step, not an automatic rewrite: re-run that statement under the
-		// historical grantor, then the statements the first pass had not
-		// reached. The operator reads the archive and decides this by hand; the
-		// test performs exactly that decision.
-		if !strings.Contains(out, `permission denied to grant privileges as role "app_admin"`) {
-			t.Fatalf("operator globals restore: %v\n%s", restoreErr, out)
+	// pg_dumpall records the historical grantor: the membership is emitted with
+	// GRANTED BY app_admin, and a bootstrap admin executing it directly is
+	// refused. This is the documented reviewed step, not an automatic rewrite:
+	// the operator removes only that conflicting clause from the archive's own
+	// statement and retries the remaining tail as bootstrap. The test performs
+	// exactly that decision on the fetched bytes.
+	if restoreErr == nil {
+		t.Fatalf("operator globals restore: the historical GRANTED BY was not refused\n%s", out)
+	}
+	if !strings.Contains(out, `permission denied to grant privileges as role "app_admin"`) {
+		t.Fatalf("operator globals restore: %v\n%s", restoreErr, out)
+	}
+	t.Logf("postgres %s: historical GRANTED BY refused under the bootstrap admin; explicit reviewed reassignment applies the membership", major)
+	// The bootstrap admin becomes the grantor: preservation would require the
+	// historical grantor to hold ADMIN OPTION, which the archive does not
+	// carry. This is the documented second branch of the procedure — an
+	// explicit reviewed reassignment, never a silent ACL skip — and the
+	// checks below prove the membership and every other global object.
+	idx := strings.Index(globals, "GRANT app_writer TO app_reader")
+	if idx < 0 {
+		t.Fatalf("fetched globals artifact lacks the refused membership statement:\n%s", globals)
+	}
+	tail := globals[idx:]
+	// pg_dumpall opens restricted mode with `\restrict <token>` near the top and
+	// closes it with a matching `\unrestrict <token>` at the end. Slicing the tail
+	// loses the opening line, so carry it over verbatim: psql refuses a lone
+	// `\unrestrict` with "not currently in restricted mode" and ON_ERROR_STOP
+	// turns that into a non-zero exit.
+	restrictLine := ""
+	for _, line := range strings.Split(globals[:idx], "\n") {
+		if strings.HasPrefix(line, `\restrict `) {
+			restrictLine = line
 		}
-		t.Logf("postgres %s: historical GRANTED BY refused under the bootstrap admin; explicit reviewed reassignment applies the membership", major)
-		// The bootstrap admin becomes the grantor: preservation would require the
-		// historical grantor to hold ADMIN OPTION, which the archive does not
-		// carry. This is the documented second branch of the procedure — an
-		// explicit reviewed reassignment, never a silent ACL skip — and the
-		// checks below prove the membership and every other global object.
-		reviewed := `GRANT app_writer TO app_reader;
-CREATE TABLESPACE e2e_ts LOCATION '/tmp/e2e_ts';
-ALTER ROLE app_reader SET search_path = app, public;`
-		if out, err := e.exec(reviewed, "kubectl", "exec", "-i", "-n", ns, "deploy/pg-target", "--",
-			"env", "PGPASSWORD=e2e-postgres-password", "psql", "-X", "-v", "ON_ERROR_STOP=1",
-			"-h", "127.0.0.1", "-U", "bootstrap", "-d", "postgres", "-f", "-"); err != nil {
-			t.Fatalf("reviewed globals reassignment: %v\n%s", err, out)
-		}
-		if got := e.psqlIn(t, ns, "deploy/pg-target", "bootstrap", "postgres",
-			"select r.rolname from pg_auth_members m join pg_roles r on r.oid = m.grantor where m.roleid = 'app_writer'::regrole and m.member = 'app_reader'::regrole"); got != "bootstrap" {
-			t.Fatalf("membership grantor = %q, want the reviewed bootstrap grantor", got)
-		}
+	}
+	if restrictLine == "" && strings.Contains(tail, `\unrestrict `) {
+		t.Fatalf("fetched globals artifact closes restricted mode without opening it")
+	}
+	reviewed := strings.Replace(tail, " GRANTED BY app_admin;", ";", 1)
+	if reviewed == tail {
+		t.Fatalf("fetched globals artifact lacks the historical GRANTED BY clause:\n%s", tail)
+	}
+	if restrictLine != "" {
+		reviewed = restrictLine + "\n" + reviewed
+	}
+	if out, err := e.exec(reviewed, "kubectl", "exec", "-i", "-n", ns, "deploy/pg-target", "--",
+		"env", "PGPASSWORD=e2e-postgres-password", "psql", "-X", "-v", "ON_ERROR_STOP=1",
+		"-h", "127.0.0.1", "-U", "bootstrap", "-d", "postgres", "-f", "-"); err != nil {
+		t.Fatalf("reviewed globals reassignment: %v\n%s", err, out)
+	}
+	if got := e.psqlIn(t, ns, "deploy/pg-target", "bootstrap", "postgres",
+		"select r.rolname from pg_auth_members m join pg_roles r on r.oid = m.grantor where m.roleid = 'app_writer'::regrole and m.member = 'app_reader'::regrole"); got != "bootstrap" {
+		t.Fatalf("membership grantor = %q, want the reviewed bootstrap grantor", got)
 	}
 	e.checkRestoredGlobals(t, ns)
 

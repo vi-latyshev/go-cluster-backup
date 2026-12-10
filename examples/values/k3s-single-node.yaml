@@ -10,10 +10,32 @@
 # enforcement. The default values do pass `restricted`; this file is what
 # changes that.
 #
-#   helm install backup oci://ghcr.io/vi-latyshev/charts/go-cluster-backup \
-#     --namespace backup --create-namespace \
-#     -f examples/values/k3s-single-node.yaml \
-#     --set-file config=examples/config/k3s-single-node.yaml
+# Replace this recipient before installation and keep your own private identity.
+# Backups made with the example recipient cannot be restored.
+# Generate a post-quantum identity once (`age-keygen -o "$HOME/backup-restore-identity.txt"`,
+# v1.4+; refuses to overwrite an existing file), keep it for restore, then install
+# with `AGE_IDENTITY="$HOME/backup-restore-identity.txt"`:
+#
+#   (
+#     set -euC
+#     RECIPIENT="$(age-keygen -y "${AGE_IDENTITY:?set AGE_IDENTITY to your age identity file}")"
+#     RENDERED="$(RECIPIENT="$RECIPIENT" LC_ALL=C awk '
+#       BEGIN {
+#         r = ENVIRON["RECIPIENT"]
+#         if (r !~ /^age1pq1[a-z0-9]+$/) {
+#           print "expected one age1pq1... recipient (age-keygen v1.4+)" > "/dev/stderr"
+#           exit 1
+#         }
+#       }
+#       { if (index($0, r)) { n = -1; exit 1 }; n += gsub(/age1pq1[a-z0-9]+/, r); print }
+#       END { if (n != 1) exit 1 }
+#     ' examples/config/k3s-single-node.yaml)"
+#     printf '%s\n' "$RENDERED" > my-k3s-config.yaml
+#     helm install backup oci://ghcr.io/vi-latyshev/charts/go-cluster-backup \
+#       --namespace backup --create-namespace \
+#       -f examples/values/k3s-single-node.yaml \
+#       --set-file config=my-k3s-config.yaml
+#   )
 
 # The config's run.lease_hard_bound is 6000s.
 activeDeadlineSeconds: 6000

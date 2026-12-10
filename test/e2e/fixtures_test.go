@@ -7,31 +7,39 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"filippo.io/age"
+
+	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/must"
 )
 
-// Dependency images, pinned by the digest of their multi-arch index so the same
-// bytes run on every CI architecture. MinIO is gone from the public registries
-// (Docker Hub removed it, quay.io requires a login), so the S3 endpoint is
-// SeaweedFS — a real S3 server, not a mock.
+// Dependency images, pinned by version tag and the digest of their multi-arch
+// index so the same bytes run on every CI architecture. MinIO is gone from the
+// public registries (Docker Hub removed it, quay.io requires a login), so the S3
+// endpoint is SeaweedFS — a real S3 server, not a mock.
 //
-// A pin is a registry digest. The load path carries a tag, not a digest, so
-// each pin is pulled by digest and re-tagged with pinnedTag before the cluster
-// ever sees it.
+// A pin is a version tag and a registry digest: the tag names the release for a
+// reader, the digest is what the registry serves, and the two must describe the
+// same index. The load path carries a tag, not a digest, so each pin is pulled
+// by digest and re-tagged with pinnedTag before the cluster ever sees it.
 const (
-	pinPostgres   = "postgres@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5"
-	pinRedis      = "redis@sha256:896f241f438ab6a210cfb24f573b84bea721a4cbe67f1b4fd07eb638b3b02a7b"
-	pinSeaweedFS  = "chrislusf/seaweedfs@sha256:f7a49e3f3972ebed5be2ed4befa4a0c68eb7bdddba6e692d42729ceb545134b8"
-	pinEchoServer = "mendhak/http-https-echo@sha256:c4a81744e620ad3cfbffa97374c9c0e545bb3d132b07ebc7745cce6ddee745a1"
+	pinPostgres   = "postgres:18.7-alpine3.25@sha256:28d7b78a525431923d3d0131e6c35b0daea76c6f05d764fecfadc72f6203e607"
+	pinRedis      = "redis:8.12.2-alpine@sha256:1393c3a0ca1888254b6129002eec13320610ba7ca96932c8681d2ecf0cfd4740"
+	pinSeaweedFS  = "chrislusf/seaweedfs:4.57@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f"
+	pinEchoServer = "mendhak/http-https-echo:43@sha256:c4a81744e620ad3cfbffa97374c9c0e545bb3d132b07ebc7745cce6ddee745a1"
+
 	// The two PostgreSQL majors the bounded client-compatibility scenario runs:
-	// the same pinned index the image's vendor client is built from, and the
-	// next major a deployment may still run.
-	pinPostgres15 = "postgres@sha256:eab009ce9447a891d9482702d370bbf132c18563bb87cfdcc2b815c6d3b0372f"
-	pinPostgres17 = "postgres@sha256:e5d2edd28b1f8d40a0a6c0c9cdc545b19b56a0d5d88f94bc11a97d970d4700d0"
+	// the oldest and newest majors the image ships clients for. The main suite
+	// runs the current major (18).
+	pinPostgres17 = "postgres:17.12-alpine3.25@sha256:6317944d81b1119052f9ebacec92ed738d545f44a543ab7898d083f9591db5e5"
+	pinPostgres19 = "postgres:19.0-alpine3.25@sha256:ccbaa9d38cdd48ded82d58c008539b7548dc854a5691aa1807f07f64d4104f54"
 )
 
 // pinnedTag is the tag a pin is loaded under: the repository plus the first 12
-// hex of its digest, e.g. postgres@sha256:10a5… becomes postgres:e2e-10a5c69a8303.
-// It is derived, never hand-written, so a pin and its tag cannot drift.
+// hex of its digest, e.g. postgres:18.7-alpine3.25@sha256:28d7… becomes
+// postgres:e2e-28d7b78a5254. The version tag anchors the pin to its release and
+// never reaches the local name; the name is derived from the pin's repository
+// and digest, never hand-written, so a pin and its tag cannot drift.
 func pinnedTag(ref string) string {
 	repo, digest := splitImage(ref)
 	return repo + ":e2e-" + strings.TrimPrefix(digest, "sha256:")[:12]
@@ -43,15 +51,15 @@ var (
 	imageRedis      = pinnedTag(pinRedis)
 	imageSeaweedFS  = pinnedTag(pinSeaweedFS)
 	imageEchoServer = pinnedTag(pinEchoServer)
-	imagePostgres15 = pinnedTag(pinPostgres15)
 	imagePostgres17 = pinnedTag(pinPostgres17)
+	imagePostgres19 = pinnedTag(pinPostgres19)
 )
 
 // dependencyPins are the registry digests; dependencyImages are the tags the
 // cluster runs them under. The two are index-aligned.
 var (
-	dependencyPins   = []string{pinPostgres, pinRedis, pinSeaweedFS, pinEchoServer, pinPostgres15, pinPostgres17}
-	dependencyImages = []string{imagePostgres, imageRedis, imageSeaweedFS, imageEchoServer, imagePostgres15, imagePostgres17}
+	dependencyPins   = []string{pinPostgres, pinRedis, pinSeaweedFS, pinEchoServer, pinPostgres17, pinPostgres19}
+	dependencyImages = []string{imagePostgres, imageRedis, imageSeaweedFS, imageEchoServer, imagePostgres17, imagePostgres19}
 )
 
 const (
@@ -356,17 +364,16 @@ func (e *Env) createBucket(t *testing.T, ns string) {
 
 // TestPinnedTagDerivation pins the derived-tag rule. The pod specs, the load and
 // the containerd check agree only while a pin and its tag stay in step, and the
-// pin is a digest no reader can re-derive by eye.
+// pin is a tag and digest no reader can re-derive by eye. The synthetic cases
+// carry the expected tag by hand; the real pins are only checked against their
+// own derivation.
 func TestPinnedTagDerivation(t *testing.T) {
-	want := map[string]string{
-		pinPostgres:   "postgres:e2e-10a5c69a8303",
-		pinRedis:      "redis:e2e-896f241f438a",
-		pinSeaweedFS:  "chrislusf/seaweedfs:e2e-f7a49e3f3972",
-		pinEchoServer: "mendhak/http-https-echo:e2e-c4a81744e620",
-		pinPostgres15: "postgres:e2e-eab009ce9447",
-		pinPostgres17: "postgres:e2e-e5d2edd28b1f",
+	cases := map[string]string{
+		"postgres:17.12-alpine3.25@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef":                              "postgres:e2e-0123456789ab",
+		"registry.example.com:5000/ns/postgres:17.12-alpine3.25@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": "registry.example.com:5000/ns/postgres:e2e-0123456789ab",
+		"postgres@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef":                                               "postgres:e2e-0123456789ab",
 	}
-	for pin, tag := range want {
+	for pin, tag := range cases {
 		if got := pinnedTag(pin); got != tag {
 			t.Errorf("pinnedTag(%q) = %q, want %q", pin, got, tag)
 		}
@@ -385,10 +392,10 @@ func TestPinnedTagDerivation(t *testing.T) {
 func TestContainerdRef(t *testing.T) {
 	cases := map[string]string{
 		"postgres":                             "docker.io/library/postgres:latest",
-		"postgres:16":                          "docker.io/library/postgres:16",
-		"postgres:e2e-10a5c69a8303":            "docker.io/library/postgres:e2e-10a5c69a8303",
+		"postgres:17":                          "docker.io/library/postgres:17",
+		"postgres:e2e-0123456789ab":            "docker.io/library/postgres:e2e-0123456789ab",
 		"go-cluster-backup:e2e":                "docker.io/library/go-cluster-backup:e2e",
-		"chrislusf/seaweedfs:e2e-f7a49e3f3972": "docker.io/chrislusf/seaweedfs:e2e-f7a49e3f3972",
+		"chrislusf/seaweedfs:e2e-abcdef012345": "docker.io/chrislusf/seaweedfs:e2e-abcdef012345",
 		"docker.io/go-cluster-backup:e2e":      "docker.io/library/go-cluster-backup:e2e",
 		"docker.io/chrislusf/seaweedfs:e2e-x":  "docker.io/chrislusf/seaweedfs:e2e-x",
 		"ghcr.io/x/y:1":                        "ghcr.io/x/y:1",
@@ -537,10 +544,14 @@ notifiers:
 // k3sConfig is the single-node shape: the stage initContainer snapshots the
 // node's k3s datastore and the run reads it back with the staged source.
 func (e *Env) k3sConfig(ns, catalog string) string {
+	// The seal recipient is a throwaway post-quantum identity: the scenario
+	// never restores the artifact it seals.
+	recipient := must.Do(age.GenerateHybridIdentity()).Recipient().String()
 	return strings.NewReplacer(
 		"__NS__", ns,
 		"__S3__", "seaweedfs."+ns+".svc.cluster.local",
 		"__CATALOG__", catalog,
+		"__RECIPIENT__", recipient,
 	).Replace(k3sConfigTemplate)
 }
 
@@ -576,7 +587,7 @@ processors:
   seal:
     type: age
     config:
-      recipients: ["age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"]
+      recipients: ["__RECIPIENT__"]
       identities: []
 
 storages:

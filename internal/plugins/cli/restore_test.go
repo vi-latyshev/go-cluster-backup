@@ -419,7 +419,7 @@ func assertMode(t *testing.T, path string, want os.FileMode) {
 // file only with --plaintext-to-file; streaming it to stdout is always allowed,
 // and --raw (the sealed bytes) is never plaintext.
 func TestRestoreFetchSecretPlaintextRule(t *testing.T) {
-	identity, err := age.GenerateX25519Identity()
+	identity, err := age.GenerateHybridIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -821,7 +821,7 @@ func TestRestoreFetchChecksTheDecodeSideFirst(t *testing.T) {
 processors:
   sealer:
     type: age
-    config: {recipients: ["age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"], identities: [{file: /nonexistent/identity.txt}]}
+    config: {recipients: ["%s"], identities: [{file: /nonexistent/identity.txt}]}
 storages:
   exchange:
     type: local
@@ -829,7 +829,7 @@ storages:
     max_total_bytes: 1048576
     time_budget: 10s
     config: {root: %q, page_size: 100}
-`+faultyYAML, keepRetention, root)
+`+faultyYAML, testAgeRecipient(t), keepRetention, root)
 	cfg := mustWrite(t, dir, "config.yaml", configYAML(dir, body))
 	if code, _, stderr := w.main(context.Background(), "run", "--kind", "scheduled", "--config", cfg); code != 0 {
 		t.Fatalf("the run must seal without the identity file: exit %d\n%s", code, stderr)

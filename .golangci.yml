@@ -8,10 +8,10 @@ linters:
   enable:
     - errorlint
     # The repository bans //nolint outright, and `make lint` enforces the ban
-    # with a grep: golangci-lint v2.15.0's nolintlint has no option to forbid a
-    # directive, only to constrain one. These are its strictest settings, so a
-    # directive that ever slipped past the grep would still have to be specific
-    # and carry an explanation.
+    # with a grep: nolintlint has no option to forbid a directive, only to
+    # constrain one. These are its strictest settings, so a directive that ever
+    # slipped past the grep would still have to be specific and carry an
+    # explanation.
     - nolintlint
     # The loader is the empty container: registration, kinds, services, roles,
     # selection and lifecycle over the standard library only. It must not reach

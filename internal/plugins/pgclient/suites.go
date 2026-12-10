@@ -23,6 +23,15 @@ import (
 // of one major.
 var suiteBinaries = []string{"pg_dump", "pg_dumpall", "pg_restore", "psql"}
 
+// minMajor is the oldest PostgreSQL server and client suite this build
+// supports. Older majors are refused, never used with a "nearest major".
+const minMajor = 17
+
+// errPathSuiteUnsupported marks a complete PATH suite below minMajor. Such a
+// suite is only a candidate of last resort, so it never vetoes a supported
+// suite that client_dirs supplies.
+var errPathSuiteUnsupported = errors.New("PATH suite is below the minimum supported major")
+
 // Suite is one complete set of PostgreSQL client programs of one major. The
 // zero value is not usable; only resolution returns one.
 type Suite struct {
@@ -35,9 +44,9 @@ type Suite struct {
 func (s Suite) Path(bin string) string { return s.paths[bin] }
 
 // CheckBinaries proves the local client suites without a server: every
-// configured directory that exists must hold the whole suite of one major, its
-// binaries must report the major its directory name states, and at least one
-// suite — from a directory or from PATH — must be usable. A directory that
+// configured directory that exists must hold the whole suite of one supported
+// major, its binaries must report the major its directory name states, and at
+// least one suite — from a directory or from PATH — must be usable. A directory that
 // does not exist is skipped: a deployment may name a mount point of an optional
 // installation, and PATH remains the last candidate. This is the optional
 // instances.CheckBinaries capability; it never touches the network.
@@ -62,6 +71,11 @@ func (c *Conn) Select(ctx context.Context, pass, database string) (Suite, error)
 	server, err := c.ServerMajor(ctx, pass, database)
 	if err != nil {
 		return Suite{}, err
+	}
+	if server < minMajor {
+		return Suite{}, pluginerrors.Permanent(fmt.Errorf(
+			"server major %d is below the minimum supported major %d: this build supports PostgreSQL %d and newer",
+			server, minMajor, minMajor))
 	}
 	for _, s := range suites {
 		if s.Major == server {
@@ -150,7 +164,12 @@ func (c *Conn) resolveSuites(ctx context.Context) ([]Suite, error) {
 		suites = append(suites, suite)
 	}
 	if suite, ok, err := suiteOnPath(ctx); err != nil {
-		errs = append(errs, err)
+		// An unused PATH install below the minimum is not a veto: a supported
+		// suite from client_dirs carries the proof. It is a refusal only when
+		// PATH is the sole candidate.
+		if !errors.Is(err, errPathSuiteUnsupported) || len(suites) == 0 {
+			errs = append(errs, err)
+		}
 	} else if ok {
 		suites = append(suites, suite)
 	}
@@ -168,8 +187,8 @@ func (c *Conn) resolveSuites(ctx context.Context) ([]Suite, error) {
 // suiteInDir validates one existing directory as a suite: all four programs
 // present, all four of one major, and that major equal to the one its own name
 // ends in when the name states one. The name check is what catches a directory
-// whose contents a version bump replaced: /usr/libexec/postgresql15 holding 16
-// is a broken image, not a usable 16 suite.
+// whose contents a version bump replaced: /usr/libexec/postgresql17 holding 18
+// is a broken image, not a usable 18 suite.
 func suiteInDir(ctx context.Context, dir string) (Suite, error) {
 	paths := make(map[string]string, len(suiteBinaries))
 	majors := make([]int, 0, len(suiteBinaries))
@@ -200,6 +219,11 @@ func suiteInDir(ctx context.Context, dir string) (Suite, error) {
 		return Suite{}, pluginerrors.Permanent(fmt.Errorf(
 			"client suite %s names major %d but its programs report %d: the directory's contents do not match its version",
 			dir, want, majors[0]))
+	}
+	if majors[0] < minMajor {
+		return Suite{}, pluginerrors.Permanent(fmt.Errorf(
+			"client suite %s is major %d, below the minimum supported major %d",
+			dir, majors[0], minMajor))
 	}
 	return Suite{Major: majors[0], dir: dir, paths: paths}, nil
 }
@@ -233,6 +257,11 @@ func suiteOnPath(ctx context.Context) (Suite, bool, error) {
 				"PATH completes a PostgreSQL client suite but mixes majors: %s is %d and %s is %d; install one major or name the suite's directory in client_dirs",
 				suiteBinaries[0], majors[0], suiteBinaries[i], majors[i]))
 		}
+	}
+	if majors[0] < minMajor {
+		return Suite{}, false, pluginerrors.Permanent(fmt.Errorf(
+			"PATH completes a PostgreSQL client suite of major %d, below the minimum supported major %d: %w",
+			majors[0], minMajor, errPathSuiteUnsupported))
 	}
 	return Suite{Major: majors[0], paths: paths}, true, nil
 }

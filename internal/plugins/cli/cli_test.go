@@ -307,7 +307,7 @@ func TestIdentityFileAbsentCostsTheRunNothing(t *testing.T) {
 processors:
   sealer:
     type: age
-    config: {recipients: ["age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"], identities: [{file: %s}]}
+    config: {recipients: ["%s"], identities: [{file: %s}]}
 storages:
   exchange:
     type: local
@@ -315,7 +315,7 @@ storages:
     max_total_bytes: 1048576
     time_budget: 10s
     config: {root: %q, page_size: 100}
-`+faultyYAML, missing, keepRetention, root)
+`+faultyYAML, testAgeRecipient(t), missing, keepRetention, root)
 	cfg := mustWrite(t, dir, "config.yaml", configYAML(dir, body))
 
 	code, stdout, stderr := w.main(context.Background(), "run", "--kind", "scheduled", "--config", cfg)
@@ -350,6 +350,46 @@ storages:
 	}
 	if !strings.Contains(stdout, missing) {
 		t.Errorf("the preflight failure does not name the identity file:\n%s", stdout)
+	}
+}
+
+// TestValidateNeverEchoesAPastedPrivateKey: age's parser quotes the string it
+// rejects, so a private key accidentally pasted into recipients must not reach
+// validate's stderr.
+func TestValidateNeverEchoesAPastedPrivateKey(t *testing.T) {
+	w := newWorld()
+	dir := t.TempDir()
+	root := filepath.Join(dir, "exchange")
+	const secret = "AGE-SECRET-KEY-PQ-1THISISNOTAVALIDKEYBUTLOOKSLIKEONEWITHMATERIAL"
+	body := fmt.Sprintf(`sources:
+  secret_thing:
+    type: synthetic
+    artifact: {group: s, name: vpn, importance: required, sensitivity: secret}
+    pipeline: [sealer]
+    config: {payload: top-secret, dir: "", origin: "test:secret"}
+processors:
+  sealer:
+    type: age
+    config: {recipients: ["%s"], identities: []}
+storages:
+  exchange:
+    type: local
+    retention: %s
+    max_total_bytes: 1048576
+    time_budget: 10s
+    config: {root: %q, page_size: 100}
+`+faultyYAML, secret, keepRetention, root)
+	cfg := mustWrite(t, dir, "config.yaml", configYAML(dir, body))
+
+	code, stdout, stderr := w.main(context.Background(), "validate", "--config", cfg)
+	if code != exitFailure {
+		t.Fatalf("validate accepted a pasted private key: exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "recipients/0") {
+		t.Errorf("validate does not name the offending recipient:\n%s", stderr)
+	}
+	if strings.Contains(stdout, secret) || strings.Contains(stderr, secret) {
+		t.Errorf("validate echoed the private key\nstdout: %s\nstderr: %s", stdout, stderr)
 	}
 }
 

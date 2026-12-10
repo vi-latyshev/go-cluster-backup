@@ -21,7 +21,7 @@ const fixtureModule = "example.test/app"
 // generated composition root that ties them together.
 func healthyTree() map[string]string {
 	return map[string]string{
-		"go.mod":                    "module " + fixtureModule + "\n\ngo 1.27.4\n",
+		"go.mod":                    "module " + fixtureModule + "\n\ngo 1.27.0\n",
 		"internal/loader/loader.go": loaderStub,
 		"internal/plugins/thing/thing.go": `package thing
 
@@ -201,7 +201,7 @@ func addStubModules(t *testing.T, root string, files map[string]string) {
 		if err := os.MkdirAll(target, 0o755); err != nil {
 			t.Fatalf("create stub module %s: %v", dir, err)
 		}
-		if err := os.WriteFile(filepath.Join(target, "go.mod"), []byte("module "+importPath+"\n\ngo 1.27.4\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(target, "go.mod"), []byte("module "+importPath+"\n\ngo 1.27.0\n"), 0o644); err != nil {
 			t.Fatalf("write stub module %s: %v", dir, err)
 		}
 		if err := os.WriteFile(filepath.Join(target, "stub.go"), []byte(source), 0o644); err != nil {
@@ -234,7 +234,7 @@ func moduleTree(t *testing.T, files map[string]string) string {
 		all[name] = content
 	}
 	if _, ok := all["go.mod"]; !ok {
-		all["go.mod"] = "module " + fixtureModule + "\n\ngo 1.27.4\n"
+		all["go.mod"] = "module " + fixtureModule + "\n\ngo 1.27.0\n"
 	}
 	return writeTree(t, all)
 }

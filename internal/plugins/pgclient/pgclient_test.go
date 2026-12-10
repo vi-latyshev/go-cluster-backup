@@ -205,7 +205,7 @@ func TestCheckBinariesSkipsMissingDirectories(t *testing.T) {
 	t.Setenv("STUB_LOG", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 	missing := filepath.Join(t.TempDir(), "postgresql18")
-	conn := newConn(t, missing, suiteDir(t, 16))
+	conn := newConn(t, missing, suiteDir(t, 17))
 	if err := conn.CheckBinaries(context.Background()); err != nil {
 		t.Fatalf("CheckBinaries: %v", err)
 	}
@@ -284,10 +284,10 @@ func TestCheckBinariesRefusesUnusableDirectories(t *testing.T) {
 		}
 	})
 	t.Run("a directory whose name states another major", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "postgresql15")
-		stubSuite(t, dir, map[string]int{"*": 16}, "160006")
+		dir := filepath.Join(t.TempDir(), "postgresql17")
+		stubSuite(t, dir, map[string]int{"*": 18}, "180006")
 		err := newConn(t, dir).CheckBinaries(context.Background())
-		if err == nil || !strings.Contains(err.Error(), "names major 15") {
+		if err == nil || !strings.Contains(err.Error(), "names major 17") {
 			t.Fatalf("CheckBinaries = %v, want the directory major named", err)
 		}
 	})
@@ -374,6 +374,116 @@ func TestCheckBinariesRefusesUnreadableVersions(t *testing.T) {
 	})
 }
 
+// TestCheckBinariesRefusesUnsupportedSuites: a complete matching suite of a
+// major below the minimum is a fixed refusal, whichever candidate supplies it.
+// The refusal names the minimum; PostgreSQL 17 remains the accepted boundary.
+func TestCheckBinariesRefusesUnsupportedSuites(t *testing.T) {
+	t.Setenv("STUB_LOG", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	for _, major := range []int{15, 16} {
+		t.Run(strconv.Itoa(major)+" in client_dirs", func(t *testing.T) {
+			err := newConn(t, suiteDir(t, major)).CheckBinaries(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "below the minimum supported major 17") {
+				t.Fatalf("CheckBinaries = %v, want the unsupported directory suite refused", err)
+			}
+			if class, _ := pluginerrors.ClassOf(err); class != pluginerrors.ClassPermanent {
+				t.Fatalf("class = %q, want permanent (%v)", class, err)
+			}
+		})
+		t.Run(strconv.Itoa(major)+" on PATH", func(t *testing.T) {
+			pathDir := filepath.Join(t.TempDir(), "bin")
+			stubSuite(t, pathDir, map[string]int{"*": major}, strconv.Itoa(major)+"0006")
+			t.Setenv("PATH", pathDir)
+			err := newConn(t, filepath.Join(t.TempDir(), "postgresql18")).CheckBinaries(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "below the minimum supported major 17") {
+				t.Fatalf("CheckBinaries = %v, want the unsupported PATH suite refused", err)
+			}
+			if class, _ := pluginerrors.ClassOf(err); class != pluginerrors.ClassPermanent {
+				t.Fatalf("class = %q, want permanent (%v)", class, err)
+			}
+		})
+	}
+}
+
+// TestCheckBinariesAcceptsTheMinimumMajor: 17 is the oldest supported suite.
+func TestCheckBinariesAcceptsTheMinimumMajor(t *testing.T) {
+	t.Setenv("STUB_LOG", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	if err := newConn(t, suiteDir(t, 17)).CheckBinaries(context.Background()); err != nil {
+		t.Fatalf("CheckBinaries refused PostgreSQL 17: %v", err)
+	}
+}
+
+// TestCheckBinariesIgnoresAnUnusedUnsupportedPATHSuite: a supported configured
+// suite is the proof even when PATH happens to hold an older complete suite. An
+// unused PATH install never vetoes the configured suite, in CheckBinaries or
+// Select, and Select still answers the configured 17 suite.
+func TestCheckBinariesIgnoresAnUnusedUnsupportedPATHSuite(t *testing.T) {
+	t.Setenv("STUB_LOG", t.TempDir())
+	for _, major := range []int{15, 16} {
+		t.Run(strconv.Itoa(major)+" on PATH", func(t *testing.T) {
+			pathDir := filepath.Join(t.TempDir(), "bin")
+			stubSuite(t, pathDir, map[string]int{"*": major}, strconv.Itoa(major)+"0006")
+			t.Setenv("PATH", pathDir)
+			dir := suiteDir(t, 17)
+			conn := newConn(t, dir)
+			if err := conn.CheckBinaries(context.Background()); err != nil {
+				t.Fatalf("an unused PATH suite vetoed a configured suite: %v", err)
+			}
+			pass, err := conn.ReadPassword()
+			if err != nil {
+				t.Fatal(err)
+			}
+			suite, err := conn.Select(context.Background(), pass, "app")
+			if err != nil {
+				t.Fatalf("Select: %v", err)
+			}
+			if suite.Major != 17 || !strings.Contains(suite.Path("pg_dump"), dir) {
+				t.Fatalf("selected %d from %q, want 17 from %q", suite.Major, suite.Path("pg_dump"), dir)
+			}
+		})
+	}
+}
+
+// TestSelectRefusesAServerBelowTheMinimum: a server older than the minimum is
+// refused by name before any suite is selected, while 17 remains accepted.
+func TestSelectRefusesAServerBelowTheMinimum(t *testing.T) {
+	t.Setenv("STUB_LOG", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	for _, tc := range []struct {
+		name    string
+		server  string
+		wantErr bool
+	}{
+		{"15", "150006", true},
+		{"16", "160009", true},
+		{"17", "170006", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "postgresql17")
+			stubSuite(t, dir, map[string]int{"*": 17}, tc.server)
+			conn := newConn(t, dir)
+			pass, err := conn.ReadPassword()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = conn.Select(context.Background(), pass, "app")
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("Select refused PostgreSQL 17: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "below the minimum supported major 17") {
+				t.Fatalf("Select = %v, want the old server refused", err)
+			}
+			if class, _ := pluginerrors.ClassOf(err); class != pluginerrors.ClassPermanent {
+				t.Fatalf("class = %q, want permanent (%v)", class, err)
+			}
+		})
+	}
+}
+
 // TestCheckBinariesFindsAPATHSuite: a suite installed the ordinary way — all
 // four programs on PATH — is the last candidate when no configured directory
 // holds one.
@@ -402,7 +512,7 @@ func TestCheckBinariesJudgesPATHLast(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", pathDir)
-	if err := newConn(t, suiteDir(t, 16)).CheckBinaries(context.Background()); err != nil {
+	if err := newConn(t, suiteDir(t, 17)).CheckBinaries(context.Background()); err != nil {
 		t.Fatalf("a partial PATH failed a complete configured suite: %v", err)
 	}
 	err := newConn(t, filepath.Join(t.TempDir(), "postgresql18")).CheckBinaries(context.Background())
@@ -468,7 +578,7 @@ func TestCheckBinariesReportsACancelledVersionProbe(t *testing.T) {
 func TestCheckBinariesRefusesAMixedPATHSuite(t *testing.T) {
 	t.Setenv("STUB_LOG", t.TempDir())
 	pathDir := filepath.Join(t.TempDir(), "bin")
-	stubSuite(t, pathDir, map[string]int{"*": 18, "psql": 16}, "180006")
+	stubSuite(t, pathDir, map[string]int{"*": 18, "psql": 17}, "180006")
 	t.Setenv("PATH", pathDir)
 	err := newConn(t, filepath.Join(t.TempDir(), "postgresql18")).CheckBinaries(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "mixes majors") {
@@ -576,7 +686,7 @@ func TestSelectRefusesAnAbsentMajor(t *testing.T) {
 	t.Setenv("STUB_LOG", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 	dir := filepath.Join(t.TempDir(), "postgresql17")
-	stubSuite(t, dir, map[string]int{"*": 17}, "150006")
+	stubSuite(t, dir, map[string]int{"*": 17}, "190000")
 	// A second suite of the same major proves the refusal lists one major once.
 	conn := newConn(t, dir, suiteDir(t, 17))
 	pass, err := conn.ReadPassword()
@@ -593,7 +703,7 @@ func TestSelectRefusesAnAbsentMajor(t *testing.T) {
 	if class, _ := pluginerrors.ClassOf(err); class != pluginerrors.ClassPermanent {
 		t.Fatalf("class = %q, want permanent (%v)", class, err)
 	}
-	if !strings.Contains(err.Error(), "server major 15") || !strings.Contains(err.Error(), "17") {
+	if !strings.Contains(err.Error(), "server major 19") || !strings.Contains(err.Error(), "17") {
 		t.Fatalf("the refusal names neither the server major nor the held one: %v", err)
 	}
 }
@@ -645,13 +755,13 @@ func TestServerMajorReportsAnUnparsableAnswer(t *testing.T) {
 func TestNewestPrefersTheHighestMajor(t *testing.T) {
 	t.Setenv("STUB_LOG", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
-	conn := newConn(t, suiteDir(t, 17), suiteDir(t, 18), suiteDir(t, 15))
+	conn := newConn(t, suiteDir(t, 17), suiteDir(t, 19), suiteDir(t, 18))
 	suite, err := conn.Newest(context.Background())
 	if err != nil {
 		t.Fatalf("Newest: %v", err)
 	}
-	if suite.Major != 18 {
-		t.Fatalf("newest major = %d, want 18", suite.Major)
+	if suite.Major != 19 {
+		t.Fatalf("newest major = %d, want 19", suite.Major)
 	}
 }
 

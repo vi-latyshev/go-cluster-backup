@@ -331,7 +331,7 @@ sources:
     config: {dir: /backup/staged, name: k3s-state}
 processors:
   zstd3: {type: fake, config: {level: 3, concurrency: 1, window_bytes: 8388608}}
-  seal:  {type: fake,  config: {recipients: ["age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"]}}
+  seal:  {type: fake,  config: {recipients: ["age1pq1example"]}}
 storages:
   primary:
     type: fake
@@ -449,7 +449,7 @@ stage:
       config: {datastore: /k3s-db/state.db, token: /k3s-token, scratch_dir: /plain, busy_timeout: 10s, integrity_check: quick}
 processors:
   zstd3: {type: fake, config: {level: 3, concurrency: 1, window_bytes: 8388608}}
-  seal: {type: fake, config: {recipients: ["age1example"]}}
+  seal: {type: fake, config: {recipients: ["age1pq1example"]}}
 `
 
 func TestClusterStageYAMLDecodesAndStages(t *testing.T) {

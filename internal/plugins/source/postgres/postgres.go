@@ -2,7 +2,7 @@
 // streams out of pg_dump's stdout; the call returns after pg_dump has exited,
 // and a non-zero exit is an error of this call, never a short dump reported as
 // success. The client suite is selected by the server's exact major: the image
-// carries PostgreSQL 15 through 18, and a server is dumped only by the client
+// carries PostgreSQL 17 through 19, and a server is dumped only by the client
 // of its own major.
 //
 // The instance is also the restorer and the prober of such an artifact:
@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"io"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -43,7 +42,7 @@ type Config struct {
 	Password        configuration.Secret `json:"password" doc:"file holding the role's password; never passed on a command line"`
 	ClientDirs      []string             `json:"client_dirs" doc:"directories holding a PostgreSQL client suite — pg_dump, pg_dumpall, pg_restore and psql of one major; a directory that does not exist is skipped, and PATH is the last candidate"`
 	Format          string               `json:"format" doc:"pg_dump output format: custom, tar or plain"`
-	Compression     string               `json:"compression" doc:"pg_dump --compress argument, e.g. none or zstd:3; a PostgreSQL 15 server, whose pg_dump takes only a numeric level, is mapped when the dump runs"`
+	Compression     string               `json:"compression" doc:"pg_dump --compress argument, e.g. none or zstd:3"`
 	ConnectAttempts int                  `json:"connect_attempts" doc:"TCP connect attempts before a dump gives up"`
 	ConnectInterval model.Duration       `json:"connect_interval" doc:"wait between connect attempts; also the per-attempt dial timeout"`
 	// AllDatabases makes this instance enumerate the server's databases instead
@@ -137,51 +136,17 @@ func (s *Source) Dump(ctx context.Context, dst io.Writer) error {
 	if err != nil {
 		return err
 	}
-	compress, err := compressionValue(suite.Major, s.cfg.Compression)
-	if err != nil {
-		return err
-	}
-	cmd := s.conn.Command(ctx, suite, "pg_dump", pass, s.dumpArgs(compress)...)
+	cmd := s.conn.Command(ctx, suite, "pg_dump", pass, s.dumpArgs()...)
 	_, err = s.conn.Stream(ctx, cmd, dst)
 	return err
 }
 
-func (s *Source) dumpArgs(compress string) []string {
+func (s *Source) dumpArgs() []string {
 	return []string{
 		"-F" + formatFlag[s.cfg.Format],
-		"--compress=" + compress,
+		"--compress=" + s.cfg.Compression,
 		pgclient.DBNameArg(s.cfg.Database),
 	}
-}
-
-// compressionValue is the value pg_dump --compress takes on the selected
-// client's major. PostgreSQL 16 introduced METHOD[:LEVEL]; PostgreSQL 15's
-// pg_dump takes only a numeric level, so every configured value is mapped
-// there — none is 0 and gzip:N is N — and a method it cannot express, or a
-// gzip level it does not state, is refused by name instead of being handed to
-// pg_dump as a value it reads as a number or rejects at 04:20.
-func compressionValue(major int, compression string) (string, error) {
-	if major >= 16 {
-		return compression, nil
-	}
-	switch {
-	case compression == "none":
-		return "0", nil
-	case len(compression) == 1 && compression[0] >= '0' && compression[0] <= '9':
-		return compression, nil
-	case strings.HasPrefix(compression, "gzip:"):
-		level := strings.TrimPrefix(compression, "gzip:")
-		if len(level) > 2 {
-			break
-		}
-		n, err := strconv.Atoi(level)
-		if err == nil && n >= 0 && n <= 9 {
-			return level, nil
-		}
-	}
-	return "", pluginerrors.Permanent(fmt.Errorf(
-		"compression %q cannot be expressed to a PostgreSQL %d server's pg_dump: its --compress takes a numeric level 0-9, so use none, a level or gzip:LEVEL; the METHOD[:LEVEL] syntax needs a PostgreSQL 16 or newer client",
-		compression, major))
 }
 
 // Units enumerates the server's databases as one artifact each: with

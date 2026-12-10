@@ -35,7 +35,7 @@ tests that; the shipped CRD is the only source:
 
 ```console
 docker run --rm -v "$PWD/examples/monitoring:/src:ro" --entrypoint sh \
-  prom/prometheus:v3.6.0 -c '
+  prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06 -c '
     cd /tmp &&
     awk "f{print} /^spec:/{f=1}" /src/prometheusrule.yaml > rules.extracted.yaml &&
     cp /src/prometheusrules_test.yaml . &&

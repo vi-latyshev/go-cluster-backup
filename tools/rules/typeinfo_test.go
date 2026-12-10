@@ -346,13 +346,13 @@ func TestThirdPartyModuleLeak(t *testing.T) {
 	scanned := mustScan(t, map[string]string{
 		"go.mod": `module example.test/app
 
-go 1.27.4
+go 1.27.0
 
 require example.test/dep v0.0.0
 
 replace example.test/dep => ./third_party/dep
 `,
-		"third_party/dep/go.mod": "module example.test/dep\n\ngo 1.27.4\n",
+		"third_party/dep/go.mod": "module example.test/dep\n\ngo 1.27.0\n",
 		"third_party/dep/box.go": `package dep
 
 type Box[T any] struct{ V T }
@@ -466,7 +466,7 @@ func TestImportListedSeams(t *testing.T) {
 	})
 	t.Run("import map", func(t *testing.T) {
 		root := writeTree(t, map[string]string{
-			"go.mod":      "module example.test/remapped\n\ngo 1.27.4\n",
+			"go.mod":      "module example.test/remapped\n\ngo 1.27.0\n",
 			"remapped.go": "package remapped\n\nimport _ \"original\"\n",
 		})
 		listed := map[string]*listedPackage{
@@ -486,7 +486,7 @@ func TestImportListedSeams(t *testing.T) {
 	})
 	t.Run("unparseable dependency", func(t *testing.T) {
 		root := writeTree(t, map[string]string{
-			"go.mod":    "module example.test/broken\n\ngo 1.27.4\n",
+			"go.mod":    "module example.test/broken\n\ngo 1.27.0\n",
 			"broken.go": "package broken func",
 		})
 		listed := map[string]*listedPackage{
@@ -500,7 +500,7 @@ func TestImportListedSeams(t *testing.T) {
 	})
 	t.Run("checker without a package", func(t *testing.T) {
 		root := writeTree(t, map[string]string{
-			"go.mod":   "module example.test/empty\n\ngo 1.27.4\n",
+			"go.mod":   "module example.test/empty\n\ngo 1.27.0\n",
 			"empty.go": "package empty\n",
 		})
 		listed := map[string]*listedPackage{
@@ -555,13 +555,13 @@ func TestR1_ModelPreservesIdenticalStructTags(t *testing.T) {
 	root := writeTree(t, checkedTree(map[string]string{
 		"go.mod": `module example.test/app
 
-go 1.27.4
+go 1.27.0
 
 require example.test/dep v0.0.0
 
 replace example.test/dep => ./third_party/dep
 `,
-		"third_party/dep/go.mod":     "module example.test/dep\n\ngo 1.27.4\n",
+		"third_party/dep/go.mod":     "module example.test/dep\n\ngo 1.27.0\n",
 		"third_party/dep/payload.go": "package dep\n\ntype Payload struct {\n\tValue int `json:\"value\"`\n}\n\nfunc Accept(Payload) {}\n",
 		"internal/fixture/consumer/use.go": `package consumer
 
