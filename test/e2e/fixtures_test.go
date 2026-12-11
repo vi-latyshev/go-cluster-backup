@@ -23,7 +23,7 @@ import (
 // same index. The load path carries a tag, not a digest, so each pin is pulled
 // by digest and re-tagged with pinnedTag before the cluster ever sees it.
 const (
-	pinPostgres   = "postgres:18.7-alpine3.25@sha256:28d7b78a525431923d3d0131e6c35b0daea76c6f05d764fecfadc72f6203e607"
+	pinPostgres   = "postgres:18.7-alpine3.25@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58"
 	pinRedis      = "redis:8.12.2-alpine@sha256:1393c3a0ca1888254b6129002eec13320610ba7ca96932c8681d2ecf0cfd4740"
 	pinSeaweedFS  = "chrislusf/seaweedfs:4.57@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f"
 	pinEchoServer = "mendhak/http-https-echo:43@sha256:c4a81744e620ad3cfbffa97374c9c0e545bb3d132b07ebc7745cce6ddee745a1"
@@ -31,13 +31,13 @@ const (
 	// The two PostgreSQL majors the bounded client-compatibility scenario runs:
 	// the oldest and newest majors the image ships clients for. The main suite
 	// runs the current major (18).
-	pinPostgres17 = "postgres:17.12-alpine3.25@sha256:6317944d81b1119052f9ebacec92ed738d545f44a543ab7898d083f9591db5e5"
-	pinPostgres19 = "postgres:19.0-alpine3.25@sha256:ccbaa9d38cdd48ded82d58c008539b7548dc854a5691aa1807f07f64d4104f54"
+	pinPostgres17 = "postgres:17.12-alpine3.25@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"
+	pinPostgres19 = "postgres:19.0-alpine3.25@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89"
 )
 
 // pinnedTag is the tag a pin is loaded under: the repository plus the first 12
-// hex of its digest, e.g. postgres:18.7-alpine3.25@sha256:28d7… becomes
-// postgres:e2e-28d7b78a5254. The version tag anchors the pin to its release and
+// hex of its digest, e.g. postgres:18.7-alpine3.25@sha256:160c… becomes
+// postgres:e2e-160c9d77c84f. The version tag anchors the pin to its release and
 // never reaches the local name; the name is derived from the pin's repository
 // and digest, never hand-written, so a pin and its tag cannot drift.
 func pinnedTag(ref string) string {
