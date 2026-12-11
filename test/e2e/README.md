@@ -17,7 +17,7 @@ Off unless `GCB_E2E=1`, so `go test ./...` stays fast and needs no cluster.
 | `GCB_E2E_CLUSTER` | no | k3d cluster name, default `gcb-e2e` |
 | `GCB_E2E_NAMESPACE` | no | namespace prefix, default `gcb-e2e` |
 | `GCB_E2E_COVERDIR` | no | **absolute** host directory for coverage data |
-| `GCB_E2E_K3S_IMAGE` | no | k3s image, default `rancher/k3s:v1.37.1-k3s1` |
+| `GCB_E2E_K3S_IMAGE` | no | k3s image, defaults to the tag and digest in [`defaultK3sImage`](e2e_test.go) |
 
 The suite creates the cluster itself when it is missing, and deletes it again
 when it created it — so a local run and a CI run use the same flags. It never
@@ -28,27 +28,23 @@ takes a checksum of `~/.kube/config` and teardown fails the run if it changed.
 
 ## Running it locally
 
-```console
-docker build -t go-cluster-backup:e2e .
-GCB_E2E=1 GCB_E2E_IMAGE=go-cluster-backup:e2e \
-GCB_E2E_COVERDIR=/tmp/gcb-e2e-coverage \
-go test -count=1 -timeout=20m ./test/e2e/...
-```
-
-The cluster is created as
+Run from the repository root:
 
 ```console
-k3d cluster create "$GCB_E2E_CLUSTER" --image rancher/k3s:v1.37.1-k3s1 --wait \
-  --volume "$GCB_E2E_COVERDIR:/var/lib/gocover@server:*"
+make e2e E2E_CLUSTER=gcb-e2e-local E2E_COVERDIR=/tmp/gcb-e2e-cover
 ```
 
-(the `--volume` only when `GCB_E2E_COVERDIR` is set). The suite then loads
-`$GCB_E2E_IMAGE` and the four dependency images into the node's containerd
-itself — see *Images* below.
+Use a cluster name reserved for this run: `make e2e` deletes that name first.
+When creating a cluster, the suite uses the selected k3s image and `--wait`.
+It mounts the coverage directory at `/var/lib/gocover` when `E2E_COVERDIR` is
+set, then loads `E2E_IMAGE` (or the `go-cluster-backup:e2e` image it builds)
+and the fixture images into the node's containerd (see [Images](#images)).
 
-Point `GCB_E2E_COVERDIR` at a directory the docker daemon can share (`$TMPDIR`
-is fine on Docker Desktop); the suite creates it and chmods it `0777`, because
-`fsGroup` is not applied to a `hostPath`.
+Point `E2E_COVERDIR` at a directory the docker daemon can share (`$TMPDIR` is
+fine on Docker Desktop); the suite creates it and chmods it `0777`, because
+`fsGroup` is not applied to a `hostPath`. `make e2e` passes its settings to the
+suite as the `GCB_E2E_*` names in the table above; run `go test` directly only
+when setting those yourself.
 
 The directory must exist when the cluster is created and must **not** be deleted
 or replaced while it lives: the node's bind mount names the inode, so a fresh
@@ -81,12 +77,10 @@ fails here with its own message instead of a five-minute Job timeout:
 
 ## Images
 
-Every dependency is pinned by the digest of its multi-arch index, so the same
-bytes run on every CI architecture. The pin is what is pulled; each is then
-loaded under a tag derived from that same digest — `postgres@sha256:10a5…`
-becomes `postgres:e2e-10a5c69a8303` — and that tag is what the pod specs name,
-with `imagePullPolicy: IfNotPresent`, so nothing is pulled from the internet
-inside the cluster.
+The [fixture pins](fixtures_test.go) identify each multi-arch index by digest.
+The suite pulls by digest and loads each image under a local tag of the form
+`<repository>:e2e-<first 12 hex digits of the digest>`. The pod specs use that
+tag with `imagePullPolicy: IfNotPresent`.
 
 The load is the suite's own `docker save` piped into the node's
 `ctr images import`, not `k3d image import`. Two things go wrong in k3d's
@@ -110,7 +104,7 @@ its name.
 | `writer_lease` | with a claim left behind by a killed holder, a second manual run is refused, never a second writer |
 | `upgrade_rejected` | an invalid config fails at the hook and the installed release is untouched |
 | `TestK3sState` | the `stage` initContainer snapshots the node's k3s datastore and the run uploads it |
-| `TestPostgresMajors` | one PostgreSQL 15 and one 17 server, sequentially: dump, probed verify, side-by-side restore, and the raw globals artifact fetched and applied by the operator procedure to a throwaway matching-major target (roles, membership, setting, tablespace, login) |
+| `TestPostgresMajors` | one PostgreSQL 17 and one 19 server, sequentially: dump, probed verify, side-by-side restore, and the raw globals artifact fetched and applied by the operator procedure to a throwaway matching-major target (roles, membership, setting, tablespace, login) |
 
 ## Coverage
 
@@ -148,18 +142,18 @@ GCB_E2E_COVERDIR="$PWD/coverage-e2e" \
 go test -count=1 -timeout=20m ./test/e2e/...
 ```
 
-- **k3d** v5.9.0 (any v5.x works). **k3s** `rancher/k3s:v1.37.1-k3s1`.
-- **kubectl** on `PATH` (any version), and **helm** is the one pinned in
-  `tools/go.mod` — the suite resolves it there, never from `PATH`.
+- **k3d**: use the version pinned by [`K3D_VERSION`](../../.github/workflows/ci.yml).
+- **kubectl** on `PATH`: use a version within one minor of the Kubernetes
+  version in the selected k3s image. **Helm** is the one pinned in
+  [`tools/go.mod`](../../tools/go.mod), never from `PATH`.
 - **image**: `docker build -t go-cluster-backup:e2e --build-arg COVER=1 .`, where
-  `COVER=1` builds with `-cover -covermode=atomic`. The suite pulls the four
-  dependency images by digest, re-tags each and loads all five into the node's
-  containerd itself (see *Images*), then verifies each ref is present.
+  `COVER=1` builds with `-cover -covermode=atomic`. The suite pulls and re-tags
+  the fixture images, loads them and the image under test into the node's
+  containerd (see [Images](#images)), then verifies each ref is present.
 - **coverage**: `GCB_E2E_COVERDIR` is a host directory bind-mounted into the
   node at `/var/lib/gocover`; the pods write there directly, so nothing is
   copied out. `make e2e` then runs
   `go tool covdata textfmt -i="$GCB_E2E_COVERDIR" -o=coverage-e2e.out` — the
   suite never writes the profile itself.
 - **timeout**: 20 minutes. Measured: ~2 minutes with the cluster and images
-  already present, ~8 minutes cold (cluster create, four image pulls, five image
-  imports, two releases, nine Jobs).
+  already present, ~8 minutes cold (cluster create, image pulls and imports, two releases, nine Jobs).

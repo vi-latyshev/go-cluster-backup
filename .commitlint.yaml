@@ -1,4 +1,4 @@
-min-version: v0.12.0
+min-version: v0.13.0
 rules:
   - header-max-length
   - type-enum

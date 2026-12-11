@@ -466,11 +466,11 @@ func (b *binariesChecker) CheckBinaries(context.Context) error {
 // deployment's fault, and the remote Check must not hide it behind a connection
 // error. A suite that holds up lets the remote Check run.
 func TestCheckProvesTheBinarySuiteBeforeTheRemoteCheck(t *testing.T) {
-	suite := &binariesChecker{err: errors.New("client suite /usr/libexec/postgresql15 names major 15 but its programs report 16")}
+	suite := &binariesChecker{err: errors.New("client suite /usr/libexec/postgresql17 names major 17 but its programs report 18")}
 	remote := &checker{}
 	inst := Instance{Kind: "source", Name: "pg", Check: remote, BinariesCheck: suite}
 	rows := testPlanner(1).Check(context.Background(), nil, Options{Instances: []Instance{inst}})
-	if len(rows) != 1 || rows[0].Err == nil || !strings.Contains(rows[0].Err.Error(), "names major 15") {
+	if len(rows) != 1 || rows[0].Err == nil || !strings.Contains(rows[0].Err.Error(), "names major 17") {
 		t.Fatalf("rows = %+v", rows)
 	}
 	if remote.calls != 0 {

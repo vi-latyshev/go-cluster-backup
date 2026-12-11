@@ -6,7 +6,7 @@ and `docs/restore.md`. This guide governs work; `CONTRIBUTING.md` covers plugins
 
 ## Tech Stack
 
-- **Language:** Go 1.27.4, module `github.com/vi-latyshev/go-cluster-backup`.
+- **Language:** Go 1.27.5, module `github.com/vi-latyshev/go-cluster-backup`.
   The Makefile derives `GOTOOLCHAIN` from go.mod. Separate `tools/go.mod` pins
   lint/vulnerability/chart tools and Helm v4, never linked into the binary.
   Targets/tests use `go tool`, never Helm from `PATH`. Tidy with
@@ -15,15 +15,13 @@ and `docs/restore.md`. This guide governs work; `CONTRIBUTING.md` covers plugins
   `go.yaml.in/yaml/v4`; domain code and plugins use JSON. The webhook also reads
   YAML but sends JSON for `body_format: yaml`. `internal/plugins/kubeapi` is
   standard-library-only.
-- **Image:** `docker.io/library/golang:1.27.4-alpine` cross-compiles from the
-  build platform into `docker.io/library/alpine:3.24.4`, with
-  `postgresql16-client` through `postgresql18-client`, `redis`, `sqlite`,
-  `tzdata`, `ca-certificates`. The PostgreSQL 15 client comes from the
-  digest-pinned `docker.io/library/postgres:15.19-alpine3.24` with its own libpq
-  in `/usr/libexec/postgresql15`; Renovate keeps that stage below 16. The
-  `client_dirs` defaults name `/usr/libexec/postgresql18` down to `15`. The build
-  prints every suite's versions and `ldd`, then
-  `/usr/local/bin/go-cluster-backup` runs `doctor` as the last build step.
+- **Image:** `docker.io/library/golang:1.27.5-alpine` cross-compiles from the
+  build platform into `docker.io/library/alpine:3.25.0`, with
+  `postgresql17-client` through `postgresql19-client`, `redis`, `sqlite`,
+  `tzdata`, `ca-certificates`. The `client_dirs` defaults name
+  `/usr/libexec/postgresql19` down to `17`. The build prints every suite's
+  versions and `ldd`, then `/usr/local/bin/go-cluster-backup` runs `doctor` as
+  the last build step.
 - **Runtime:** one-shot Kubernetes CronJobs from `charts/go-cluster-backup/`.
 
 ## Layout and ownership
@@ -485,17 +483,18 @@ For buildkit-cache-dance, `ci.yml`'s `cache-map` must match the Dockerfile's
 `go-mod`/`go-build` cache-mount IDs.
 
 `make e2e` builds `go-cluster-backup:e2e` with `--build-arg COVER=1`, or uses
-`E2E_IMAGE` from the local daemon. It requires `docker`, `k3d`, `kubectl` and
-creates/deletes a cluster with k3d v5.9.0 and `rancher/k3s:v1.37.1-k3s1`.
+`E2E_IMAGE` from the local daemon. It requires `docker`, `k3d` and `kubectl`
+and creates and deletes a k3d cluster.
 `E2E_CLUSTER` defaults to `gcb-e2e`; concurrent runs need distinct names because
 each run deletes that name first. Three top-level tests run nine scenarios.
 `TestSuite` covers install/validate hook, manual run, restore round-trip,
 previous-run failure, writer lease and rejected upgrade. `TestK3sState` stages
-and uploads the node's k3s datastore. `TestPostgresMajors` runs PostgreSQL 15
-and 17 in turn, with at most one extra server pod: dump, probed verify of the
+and uploads the node's k3s datastore. `TestPostgresMajors` runs PostgreSQL 17
+and 19 in turn, with at most one extra server pod: dump, probed verify of the
 database and globals, side-by-side restore, and the operator globals restore
 on a throwaway matching-major target. Counters in `coverage-e2e/` become
-`coverage-e2e.out` for the 100% union gate. Details: `test/e2e/README.md`.
+`coverage-e2e.out` for the 100% union gate. See `test/e2e/README.md` for the
+version pins and `kubectl` skew.
 
 Narrow a fix cycle to the affected package, then run `make check` once before
 handover. In a shared task, only the named wave runner runs aggregate gates on

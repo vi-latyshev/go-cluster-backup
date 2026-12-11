@@ -121,6 +121,14 @@ arrive already encoded — `staged`, reading what `stage` left — declares no
 pipeline: it carries the chain of the process that produced its bytes, and the
 manifest records that chain.
 
+`age` instances hold `recipients` (public keys written inline) or `identities`
+(mounted private-key files); a backup carries the former and a restore the
+latter. `recipients` accepts only post-quantum hybrid public keys
+(`age1pq1...`), generated with `age-keygen` v1.4 or later; legacy X25519
+(`age1...`) recipients are rejected. `identities` accepts both post-quantum
+(`AGE-SECRET-KEY-PQ-1...`) and legacy (`AGE-SECRET-KEY-1...`) private keys, so
+backups sealed before the upgrade stay restorable.
+
 ### Rate limit
 
 `rate_limit` is a source-envelope field, on a configured source, a discovery
@@ -204,10 +212,7 @@ each level and compare size and CPU — before changing a level.
   raising it further.
 - **Native `pg_dump` compression** — the `postgres` source passes
   `compression` to `pg_dump --compress`, and it defaults to `none` because the
-  pipeline compresses. A PostgreSQL 15 client takes only a numeric level, so
-  `none` becomes `--compress=0` and an unsupported method is refused by name
-  ([PostgreSQL clients](#postgresql-clients)). A deployment may let `pg_dump`
-  compress instead
+  pipeline compresses. A deployment may let `pg_dump` compress instead
   (`zstd:3`, `lz4`, …) and declare no `zstd` processor for that artifact: one
   compressor, never both. The stored object is then already compressed, so its
   recorded raw size is the compressed size and a message's ratio reads about
@@ -953,14 +958,15 @@ example reads all of them ([examples/monitoring](../examples/monitoring/)).
 ### PostgreSQL clients
 
 The image ships an exact-major PostgreSQL client suite for every supported
-server: `pg_dump`, `pg_dumpall`, `pg_restore` and `psql` of 15, 16, 17 and 18
-under `/usr/libexec/postgresql15` … `/usr/libexec/postgresql18`. `client_dirs`
+server: `pg_dump`, `pg_dumpall`, `pg_restore` and `psql` of 17, 18 and 19
+under `/usr/libexec/postgresql17` … `/usr/libexec/postgresql19`. `client_dirs`
 lists the directories to search, newest first by default; a directory that does
 not exist is skipped, and `PATH` is the last candidate — a complete suite there
 is usable, a partial one is not — so a custom install may point at its own
 suites. A configured directory that exists but is unusable —
 missing a program, or mixing majors — is a refusal even when another suite is
-valid: a half-installed client is never silently bypassed.
+valid: a half-installed client is never silently bypassed. PostgreSQL servers
+and client suites below major version 17 are permanently refused.
 
 A `postgres` or `postgres_globals` instance reads the server's own major once,
 with a read-only `server_version_num` query that may use any available `psql`
@@ -974,18 +980,7 @@ verify.
 `doctor` and `validate --preflight` prove the configured suites themselves
 (locally, from the merged defaults) rather than a hand-written `PATH` list, so a
 wrong-major or missing directory fails before the image or the run reaches a
-database. The PG15 suite is copied from the digest-pinned official PostgreSQL 15
-image together with its own libpq, so it is not in Alpine's package database:
-an OS package scanner cannot see it. PostgreSQL 15 reaches end of life on
-2027-11-11; the Renovate rule keeps that image below 16 on purpose, and the
-suite must be removed or replaced by a separate decision before then.
-
-A PostgreSQL 15 `pg_dump` accepts only a numeric compression level, not the
-modern method syntax. The source maps the config to it: `compression: none`
-becomes `--compress=0`, a bare number or `gzip:<level>` becomes that level.
-`gzip` without a level, `zstd`, `lz4` and every other method are refused
-permanently by name on a server whose suite is 15, instead of failing inside
-`pg_dump`. PostgreSQL 16 and later receive the configured argument unchanged.
+database.
 
 ### PostgreSQL roles and globals
 

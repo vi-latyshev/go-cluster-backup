@@ -18,9 +18,11 @@ run the same binary.
 - Storage credentials — in-cluster Secrets, or local files.
 - The `age` private key for any **sealed** artifact (an artifact whose pipeline
   includes `seal`). A restore decodes the chain the manifest records, so a sealed
-  artifact needs the identity the `age` processor instance names.
+  artifact needs the identity the `age` processor instance names. Decrypting a
+  post-quantum `.age` artifact by hand needs `age` CLI v1.3 or later (v1.4 or
+  later recommended).
 - `pg_restore` of the **same major** as the server for database restores — the
-  image ships suites for 15–18 and the tool selects the server's exact major —
+  image ships suites for 17–19 and the tool selects the server's exact major —
   and a `psql` of a matching major for the raw globals procedure; `zstd` and
   `age` only for manual unpacking.
 
@@ -97,7 +99,8 @@ reads its objects, as stored and explicitly unverified. An unreadable storage
 does not stop the walk — see [Unreachable storage](#unreachable-storage).
 
 Manual unpacking applies to stored bytes (`--raw`, or `--storage … --key …`); the
-`.zst`/`.age` members are single streams:
+`.zst`/`.age` members are single streams. Decrypting a post-quantum `.age`
+member by hand needs `age` CLI v1.3 or later (v1.4 or later recommended):
 
 | Stored object | By hand |
 |---|---|

@@ -14,6 +14,8 @@ import (
 
 	"encoding/json/jsontext"
 
+	"filippo.io/age"
+
 	"github.com/vi-latyshev/go-cluster-backup/internal/loader"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/all/components"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/catalog"
@@ -445,6 +447,28 @@ func mustRead(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// ageRecipientOnce generates the one post-quantum age identity the whole test
+// run shares: a config needs only its recipient, and key generation is the
+// expensive part.
+var ageRecipientOnce = sync.OnceValues(func() (string, error) {
+	identity, err := age.GenerateHybridIdentity()
+	if err != nil {
+		return "", err
+	}
+	return identity.Recipient().String(), nil
+})
+
+// testAgeRecipient returns a valid age recipient without duplicating a long
+// literal across test files.
+func testAgeRecipient(t *testing.T) string {
+	t.Helper()
+	recipient, err := ageRecipientOnce()
+	if err != nil {
+		t.Fatalf("generate age recipient: %v", err)
+	}
+	return recipient
 }
 
 // artifactKey returns the one object of a run that is not its manifest, so a

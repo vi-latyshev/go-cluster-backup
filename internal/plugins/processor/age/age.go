@@ -24,9 +24,10 @@ import (
 // holding none of a direction refuses that direction instead of failing on
 // the first byte.
 type Config struct {
-	// Recipients are age public keys ("age1..."), written inline: a public key
-	// is not a secret, and the plan's config quotes it in the file.
-	Recipients []string `json:"recipients" doc:"age public keys (age1...) the stream is encrypted to; empty means this instance cannot encode"`
+	// Recipients are post-quantum age public keys ("age1pq1..."), written
+	// inline: a public key is not a secret, and the plan's config quotes it in
+	// the file.
+	Recipients []string `json:"recipients" doc:"post-quantum age public keys (age1pq1...) the stream is encrypted to; empty means this instance cannot encode"`
 	// Identities are mounted private-key files, in the order they are tried.
 	// The CronJob's config carries an explicit empty list: the private key is
 	// never mounted where the backup runs.
@@ -43,11 +44,11 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(r) == "" {
 			return fmt.Errorf("recipients/%d is empty", i)
 		}
-		// A public key, so naming the offending value leaks nothing, and
-		// `validate` catches a typo without constructing anything.
-		if _, err := age.ParseX25519Recipient(r); err != nil {
-			return fmt.Errorf("recipients/%d: %w", i, err)
-		}
+	}
+	// A pasted private key must not reach diagnostics: age quotes the whole
+	// offending string, so the parser's error is replaced, never wrapped.
+	if _, err := parseRecipients(c.Recipients); err != nil {
+		return err
 	}
 	for i, id := range c.Identities {
 		if strings.TrimSpace(id.File) == "" {
@@ -55,6 +56,21 @@ func (c Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+// parseRecipients parses every recipient, naming only the index on rejection:
+// age's parser quotes the offending string, which must never reach a log or
+// `validate`'s stderr — an operator pastes a private key by mistake.
+func parseRecipients(texts []string) ([]age.Recipient, error) {
+	recipients := make([]age.Recipient, 0, len(texts))
+	for i, text := range texts {
+		recipient, err := age.ParseHybridRecipient(text)
+		if err != nil {
+			return nil, fmt.Errorf("recipients/%d: invalid post-quantum age recipient (want age1pq1...)", i)
+		}
+		recipients = append(recipients, recipient)
+	}
+	return recipients, nil
 }
 
 func identityFiles(identities []configuration.Secret) []string {

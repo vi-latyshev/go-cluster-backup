@@ -205,12 +205,12 @@ plugins:
       # The image's exact-major suites, newest first. A directory that does not
       # exist is skipped and PATH is the last candidate; every operational call
       # then uses the suite of the server's exact major.
-      client_dirs: [/usr/libexec/postgresql18, /usr/libexec/postgresql17, /usr/libexec/postgresql16, /usr/libexec/postgresql15]
+      client_dirs: [/usr/libexec/postgresql19, /usr/libexec/postgresql18, /usr/libexec/postgresql17]
 
     source/postgres_globals:
       connect_attempts: 6
       connect_interval: 5s
-      client_dirs: [/usr/libexec/postgresql18, /usr/libexec/postgresql17, /usr/libexec/postgresql16, /usr/libexec/postgresql15]
+      client_dirs: [/usr/libexec/postgresql19, /usr/libexec/postgresql18, /usr/libexec/postgresql17]
 
     source/redis:
       connect_attempts: 6

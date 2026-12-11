@@ -3,100 +3,176 @@
   "extends": [
     "config:recommended",
     ":semanticCommits",
-    "helpers:pinGitHubActionDigests",
-    "docker:pinDigests"
+    "docker:pinDigests",
+    "helpers:pinGitHubActionDigests"
   ],
-  "ignorePresets": [
-    ":ignoreModulesAndTests"
-  ],
-  "ignorePaths": [
-    "**/node_modules/**",
-    "**/bower_components/**",
-    "**/vendor/**",
-    "**/__tests__/**",
-    "**/test/**",
-    "**/tests/**",
-    "**/__fixtures__/**"
-  ],
-  "schedule": [
-    "before 6am on monday"
-  ],
+  "ignorePaths": ["**/testdata/**"],
+  "helm-values": {"enabled": false},
+  "argocd": {"managerFilePatterns": ["/^examples/argocd/.*\\.ya?ml$/"]},
+  "flux": {"managerFilePatterns": ["/^examples/flux/.*\\.ya?ml$/"]},
+  "schedule": ["before 6am on monday"],
   "timezone": "UTC",
-  "postUpdateOptions": [
-    "gomodTidy"
-  ],
+  "postUpdateOptions": ["gomodTidy"],
   "semanticCommitScope": "deps",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["test/e2e/fixtures_test.go"],
+      "matchStrings": [
+        "(?<depType>pin[A-Za-z0-9]+)\\s+= \"(?<depName>[^:\"]+):(?<currentValue>[^@\"]+)@(?<currentDigest>sha256:[a-f0-9]{64})\""
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["test/e2e/e2e_test.go"],
+      "matchStrings": [
+        "defaultK3sImage = \"(?<depName>rancher/k3s):(?<currentValue>[^@\"]+)@(?<currentDigest>sha256:[a-f0-9]{64})\""
+      ],
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "regex:^v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-k3s(?<build>\\d+)$"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [".github/workflows/ci.yml"],
+      "matchStrings": [
+        "utility-image: (?<depName>docker\\.io/library/busybox):(?<currentValue>[^@\"]+)@(?<currentDigest>sha256:[a-f0-9]{64})",
+        "image=(?<depName>moby/buildkit):(?<currentValue>[^@\"]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [".github/workflows/ci.yml"],
+      "matchStrings": ["runner: ubuntu-(?<currentValue>[0-9]+\\.[0-9]+(?:-arm)?)"],
+      "depNameTemplate": "ubuntu",
+      "datasourceTemplate": "github-runners"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [".github/workflows/ci.yml"],
+      "matchStrings": [
+        "K3D_VERSION: (?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)\\n\\s+K3D_SHA256: (?<currentDigest>[a-f0-9]{64})"
+      ],
+      "depNameTemplate": "k3d-io/k3d",
+      "datasourceTemplate": "github-release-attachments"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [".github/workflows/ci.yml"],
+      "matchStrings": [
+        "GIT_CLIFF_VERSION: (?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)\\n\\s+GIT_CLIFF_SHA256: (?<currentDigest>[a-f0-9]{64})"
+      ],
+      "depNameTemplate": "orhun/git-cliff",
+      "datasourceTemplate": "github-release-attachments"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["Makefile"],
+      "matchStrings": ["KUBECONFORM_SCHEMAS := (?<currentDigest>[a-f0-9]{40})"],
+      "packageNameTemplate": "https://github.com/yannh/kubernetes-json-schema",
+      "currentValueTemplate": "master",
+      "datasourceTemplate": "git-refs"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["examples/monitoring/README.md"],
+      "matchStrings": [
+        "(?<depName>prom/prometheus):(?<currentValue>[^@\"]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
   "packageRules": [
     {
-      "description": "Default: a dependency outside the image releases nothing.",
-      "semanticCommitType": "chore",
-      "matchPackageNames": [
-        "*"
-      ]
+      "matchPackageNames": ["*"],
+      "semanticCommitType": "chore"
     },
     {
-      "description": "The Go module is compiled into the binary, so its updates release a patch.",
-      "matchManagers": [
-        "gomod"
-      ],
-      "matchFileNames": [
-        "go.mod"
-      ],
-      "semanticCommitType": "fix",
-      "groupName": "go modules"
+      "matchManagers": ["gomod"],
+      "matchFileNames": ["go.mod"],
+      "groupName": "go modules",
+      "semanticCommitType": "fix"
     },
     {
-      "description": "A base image update changes the shipped image, so it releases a patch.",
-      "matchManagers": [
-        "dockerfile"
-      ],
-      "semanticCommitType": "fix",
-      "groupName": "container images"
+      "matchManagers": ["gomod"],
+      "matchFileNames": ["go.mod"],
+      "matchDepTypes": ["indirect"],
+      "matchPackageNames": ["golang.org/x/**", "filippo.io/**"],
+      "enabled": true
     },
     {
-      "description": "The copied PostgreSQL 15 client stays on 15: a 16 client cannot stand in a directory named 15, and the image build refuses a suite whose programs disagree with their own directory. It rides the alpine container-images group.",
-      "matchDatasources": [
-        "docker"
-      ],
-      "matchPackageNames": [
-        "docker.io/library/postgres"
-      ],
-      "allowedVersions": "<16",
-      "semanticCommitType": "fix",
-      "groupName": "container images"
-    },
-    {
-      "description": "The lint, vulnerability and chart tools never reach the binary.",
-      "matchManagers": [
-        "gomod"
-      ],
-      "matchFileNames": [
-        "tools/**"
-      ],
-      "semanticCommitType": "chore",
+      "matchManagers": ["gomod"],
+      "matchFileNames": ["tools/**"],
       "groupName": "go tools"
     },
     {
-      "description": "Pinned workflow actions are CI only.",
-      "matchManagers": [
-        "github-actions"
-      ],
-      "semanticCommitType": "chore",
+      "matchManagers": ["dockerfile"],
+      "groupName": "container images",
+      "semanticCommitType": "fix"
+    },
+    {
+      "matchDatasources": ["golang-version", "docker"],
+      "matchPackageNames": ["go", "docker.io/library/golang"],
+      "groupName": "go toolchain",
+      "rangeStrategy": "bump"
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": ["test/e2e/fixtures_test.go", "test/e2e/e2e_test.go"],
+      "groupName": "e2e images"
+    },
+    {
+      "matchDepTypes": ["pinPostgres17"],
+      "allowedVersions": ">=17 <18"
+    },
+    {
+      "matchDepTypes": ["pinPostgres"],
+      "allowedVersions": ">=18 <19"
+    },
+    {
+      "matchDepTypes": ["pinPostgres19"],
+      "allowedVersions": ">=19 <20"
+    },
+    {
+      "matchDepTypes": ["pinSeaweedFS"],
+      "allowedVersions": "/^[0-9]+\\.[0-9]+$/"
+    },
+    {
+      "matchDepTypes": ["pinEchoServer"],
+      "allowedVersions": "/^[0-9]+$/"
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchDatasources": ["!github-runners"],
       "groupName": "github actions"
     },
     {
-      "description": "The Go toolchain moves as one: the go directive of both modules and the golang image.",
-      "matchDatasources": [
-        "golang-version",
-        "docker"
-      ],
+      "matchDatasources": ["github-runners"],
+      "groupName": "github runners"
+    },
+    {
       "matchPackageNames": [
-        "go",
-        "docker.io/library/golang"
+        "moby/buildkit",
+        "docker.io/library/busybox",
+        "k3d-io/k3d",
+        "orhun/git-cliff",
+        "https://github.com/yannh/kubernetes-json-schema"
       ],
-      "groupName": "go toolchain",
-      "rangeStrategy": "bump",
-      "semanticCommitType": "fix"
+      "groupName": "ci tools"
+    },
+    {
+      "matchPackageNames": ["moby/buildkit"],
+      "allowedVersions": "/^v[0-9]+\\.[0-9]+\\.[0-9]+$/"
+    },
+    {
+      "matchManagers": ["argocd", "flux"],
+      "groupName": "gitops examples",
+      "pinDigests": false
+    },
+    {
+      "matchPackageNames": ["prom/prometheus"],
+      "groupName": "examples"
     }
   ]
 }

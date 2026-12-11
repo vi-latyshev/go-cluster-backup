@@ -430,7 +430,7 @@ func TestMarkedYAMLMarksEveryValueKind(t *testing.T) {
 func TestConfigEffectiveMarkersRoundTrip(t *testing.T) {
 	w := newWorld()
 	dir := t.TempDir()
-	file := mustWrite(t, dir, "backup.yaml", `run:
+	file := mustWrite(t, dir, "backup.yaml", fmt.Sprintf(`run:
   id_layout: fixedrun
   spool_dir: /spool
   spool_reserve_bytes: 0
@@ -461,7 +461,7 @@ processors:
   zstd: {type: zstd, config: {level: fastest, window_bytes: 1024, decode_window_bytes: 1024}}
   seal:
     type: age
-    config: {recipients: ["age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"], identities: []}
+    config: {recipients: ["%s"], identities: []}
 storages:
   offsite:
     type: s3
@@ -476,7 +476,7 @@ notifiers:
       url: https://notify.example.net/backup
       events: {run_finished: "Backup {{ .Run.Outcome }}"}
       payload: "title: {{ json .Title }}"
-`)
+`, testAgeRecipient(t)))
 	code, stdout, stderr := w.main(context.Background(), "config", "effective", "--config", file)
 	if code != exitOK {
 		t.Fatalf("exit %d\n%s", code, stderr)

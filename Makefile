@@ -36,7 +36,7 @@ KUBERNETES_VERSIONS := 1.31.0 1.36.0 1.37.0
 # `master` branch cannot change what CI validated against, and a local cache
 # makes a warm run work offline. CI caches the same directory.
 KUBECONFORM_CACHE ?= $(HOME)/.cache/kubeconform
-KUBECONFORM_SCHEMAS := e0c72a1bc5f409d1685c0e1323460c8a98cd7459
+KUBECONFORM_SCHEMAS := 8f3a9bddccbbf525cf0ec3580f752659011e1fa8
 KUBECONFORM_SCHEMA_LOCATION := https://raw.githubusercontent.com/yannh/kubernetes-json-schema/$(KUBECONFORM_SCHEMAS)/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json
 
 # The chart tests validate with the same pinned schemas and cache as the chart
@@ -75,8 +75,8 @@ E2E_CLUSTER ?= gcb-e2e
 E2E_COVERDIR ?= coverage-e2e
 E2E_IMAGE_NAME = $(if $(E2E_IMAGE),$(E2E_IMAGE),go-cluster-backup:e2e)
 
-# The repository bans `//nolint` outright. golangci-lint v2.15.0's nolintlint
-# has no option to forbid a directive (its settings are require-explanation,
+# The repository bans `//nolint` outright. golangci-lint's nolintlint has no
+# option to forbid a directive (its settings are require-explanation,
 # require-specific, allow-no-explanation and allow-unused), so the ban is this
 # grep; .golangci.yml keeps nolintlint at its strictest as a second line.
 NOLINT_PATTERN := //[[:space:]]*nolint([[:space:]:,]|$$)

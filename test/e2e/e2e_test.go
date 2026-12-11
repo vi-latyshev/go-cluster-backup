@@ -89,9 +89,9 @@ func kubeconfigFingerprint() string {
 	return hex.EncodeToString(sum[:])
 }
 
-// The k3s image the cluster runs. Pinned: the tool's primary target is k3s, and
-// an unpinned node is an unpinned target.
-const defaultK3sImage = "rancher/k3s:v1.37.1-k3s1"
+// The k3s image the cluster runs. Pinned by tag and digest: the tool's primary
+// target is k3s, and an unpinned node is an unpinned target.
+const defaultK3sImage = "rancher/k3s:v1.37.3-k3s1@sha256:80bfd663457d6bab8f12c97a6023bd681ceca2a3e9de8279e995665a33a2b956"
 
 // setup reads the environment and prepares the cluster. The suite creates the
 // cluster itself when it is missing, so a local run and a CI run use the same
@@ -187,7 +187,7 @@ func setup() (*Env, error) {
 	}
 	e.Kubeconfig = kubeconfig
 
-	// Every image is loaded once into the cluster's own containerd. Four
+	// Every image is loaded once into the cluster's own containerd. Six
 	// in-cluster pulls cost minutes of registry latency per run and fail on a
 	// throttled registry; one load is seconds and offline. The dependencies come
 	// from a registry and are pulled by their pinned digest, then re-tagged: a
@@ -235,11 +235,15 @@ func timed(name string, fn func() error) error {
 // pull and a cluster boot share no resource.
 func (e *Env) pullDependencies() error {
 	for i, pin := range dependencyPins {
-		if out, err := e.exec("", "docker", "pull", "-q", pin); err != nil {
-			return fmt.Errorf("docker pull %s: %w\n%s", pin, err, out)
+		// Pull and re-tag by digest alone: the version tag names the release, but
+		// a tag can move, and the local name is derived from the digest.
+		repo, digest := splitImage(pin)
+		ref := repo + "@" + digest
+		if out, err := e.exec("", "docker", "pull", "-q", ref); err != nil {
+			return fmt.Errorf("docker pull %s: %w\n%s", ref, err, out)
 		}
-		if out, err := e.exec("", "docker", "tag", pin, dependencyImages[i]); err != nil {
-			return fmt.Errorf("docker tag %s %s: %w\n%s", pin, dependencyImages[i], err, out)
+		if out, err := e.exec("", "docker", "tag", ref, dependencyImages[i]); err != nil {
+			return fmt.Errorf("docker tag %s %s: %w\n%s", ref, dependencyImages[i], err, out)
 		}
 	}
 	return nil
@@ -543,10 +547,17 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-// splitImage splits an image reference into repository and tag.
+// splitImage splits an image reference into repository and tag. A digest
+// reference answers its digest as the tag, and its repository carries no
+// version tag: postgres:18.7-alpine3.25@sha256:… splits into postgres and the
+// digest, so a pin's version tag never becomes part of a local name.
 func splitImage(ref string) (repo, tag string) {
 	if i := strings.LastIndex(ref, "@"); i >= 0 {
-		return ref[:i], ref[i+1:]
+		repo = ref[:i]
+		if j := strings.LastIndex(repo, ":"); j > strings.LastIndex(repo, "/") {
+			repo = repo[:j]
+		}
+		return repo, ref[i+1:]
 	}
 	if i := strings.LastIndex(ref, ":"); i > strings.LastIndex(ref, "/") {
 		return ref[:i], ref[i+1:]

@@ -554,17 +554,17 @@ func TestCheckSelectsTheServersExactMajor(t *testing.T) {
 	t.Run("a directory whose name disagrees with its programs", func(t *testing.T) {
 		t.Setenv("STUB_LOG", t.TempDir())
 		t.Setenv("PATH", t.TempDir())
-		dir := filepath.Join(t.TempDir(), "postgresql15")
-		stubSuite(t, dir, map[string]int{"*": 16}, 16)
+		dir := filepath.Join(t.TempDir(), "postgresql17")
+		stubSuite(t, dir, map[string]int{"*": 18}, 18)
 		s, err := build(t, configDirs(t, "127.0.0.1:1", "none", dir))
 		if err != nil {
 			t.Fatal(err)
 		}
 		err = s.(instances.CheckBinaries).CheckBinaries(context.Background())
 		if err == nil {
-			t.Fatal("a suite whose directory names major 15 but holds 16 was accepted")
+			t.Fatal("a suite whose directory names major 17 but holds 18 was accepted")
 		}
-		if !strings.Contains(err.Error(), "names major 15") {
+		if !strings.Contains(err.Error(), "names major 17") {
 			t.Fatalf("the refusal does not name the directory major: %v", err)
 		}
 	})
@@ -1194,13 +1194,12 @@ func TestDumpUsesTheConfiguredSuiteWithoutPATH(t *testing.T) {
 	}
 }
 
-// TestDumpMapsCompressionForPG15: a PostgreSQL 15 server's pg_dump takes only
-// a numeric --compress level, so gzip:N is mapped to N, and a method it cannot
-// express refuses the dump by name before a byte leaves the server.
-func TestDumpMapsCompressionForPG15(t *testing.T) {
+// TestDumpPassesCompressionToPgDump: a PostgreSQL 17 or newer pg_dump takes
+// METHOD[:LEVEL] itself, so the configured value reaches it unchanged.
+func TestDumpPassesCompressionToPgDump(t *testing.T) {
 	t.Setenv("STUB_LOG", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
-	s, err := build(t, configDirs(t, listener(t), "gzip:3", suiteDir(t, 15)))
+	s, err := build(t, configDirs(t, listener(t), "zstd:3", suiteDir(t, 17)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1208,23 +1207,8 @@ func TestDumpMapsCompressionForPG15(t *testing.T) {
 		t.Fatalf("Dump: %v", err)
 	}
 	argv := strings.Join(strings.Split(strings.TrimSpace(stubLog(t, "argv.pg_dump")), "\n"), " ")
-	if !strings.Contains(argv, "--compress=3") {
-		t.Fatalf("pg_dump argv = %q, want the mapped numeric level", argv)
-	}
-
-	s, err = build(t, configDirs(t, listener(t), "zstd:3", suiteDir(t, 15)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = s.Dump(context.Background(), io.Discard)
-	if err == nil {
-		t.Fatal("a zstd compression was accepted by a PostgreSQL 15 client")
-	}
-	if class, _ := pluginerrors.ClassOf(err); class != pluginerrors.ClassPermanent {
-		t.Fatalf("class = %q, want permanent (%v)", class, err)
-	}
-	if !strings.Contains(err.Error(), "zstd:3") || !strings.Contains(err.Error(), "15") {
-		t.Fatalf("the refusal names neither the value nor the major: %v", err)
+	if !strings.Contains(argv, "--compress=zstd:3") {
+		t.Fatalf("pg_dump argv = %q, want the configured value unchanged", argv)
 	}
 }
 
