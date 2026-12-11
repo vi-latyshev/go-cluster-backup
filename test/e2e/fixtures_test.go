@@ -206,7 +206,7 @@ spec:
             - name: POSTGRES_PASSWORD
               valueFrom: {secretKeyRef: {name: %[4]s, key: password}}
           readinessProbe:
-            exec: {command: ["pg_isready", "-U", "postgres"]}
+            exec: {command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "%[3]s"]}
             initialDelaySeconds: 2
             periodSeconds: 2
 ---
@@ -859,7 +859,7 @@ spec:
             - name: POSTGRES_PASSWORD
               valueFrom: {secretKeyRef: {name: %[5]s, key: password}}
           readinessProbe:
-            exec: {command: ["pg_isready", "-U", "%[4]s"]}
+            exec: {command: ["pg_isready", "-h", "127.0.0.1", "-U", "%[4]s", "-d", "app"]}
             initialDelaySeconds: 2
             periodSeconds: 2
 ---
