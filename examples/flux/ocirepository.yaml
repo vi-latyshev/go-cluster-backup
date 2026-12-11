@@ -9,7 +9,7 @@ spec:
   ref:
     # An exact version pin, never a moving tag: the chart version is the image
     # tag, and a moving tag would make the deployed configuration un-reviewable.
-    tag: "2.2.2"
+    tag: "3.0.0"
   layerSelector:
     mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
     operation: copy
