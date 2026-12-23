@@ -1,7 +1,7 @@
 # The image ships the generic distribution: every plugin under internal/plugins
 # plus the k3s_state source. The build is multi-platform: the builder runs on the
 # build host's platform and cross-compiles the target.
-FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.5-alpine@sha256:373193bcdbf03ded14f4fce730caddd5fd877bebf719d7829c50a75589e45c8d AS builder
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 ARG TARGETOS
 ARG TARGETARCH
 # COVER=1 instruments the binary for coverage collection (it writes counters to
@@ -21,7 +21,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build,id=go-build \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build $cover -trimpath -ldflags="-s -w" -o /out/go-cluster-backup ./cmd/go-cluster-backup
 
-FROM docker.io/library/alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM docker.io/library/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 # The external clients the source plugins shell out to — PostgreSQL 17, 18 and
 # 19 from the Alpine index — redis-cli, sqlite3, CA certificates for every

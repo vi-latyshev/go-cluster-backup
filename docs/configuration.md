@@ -184,8 +184,10 @@ rows, so measure your own dump the same way — compress the same raw file at
 each level and compare size and CPU — before changing a level.
 
 - **`window_bytes`** — the encoder's memory is roughly `window_bytes` times
-  `concurrency`, so a bigger window costs memory before it buys anything. Past
-  8 MiB the gain on a database dump is small; the examples ship 8 MiB.
+  `concurrency`, so a bigger window costs memory before it buys anything. At
+  `level: ultra` it adds about 100 MiB per encoder goroutine plus twice the
+  window above 8 MiB, and runs 5–40× slower than `best`. Past 8 MiB the gain
+  on a database dump is small; the examples ship 8 MiB.
   `decode_window_bytes` is the restore's own ceiling: set it to the largest
   window any run still in retention was written with, and never lower it to
   match a later reduction.

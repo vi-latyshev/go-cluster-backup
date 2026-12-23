@@ -29,14 +29,14 @@ HELM_RELEASE ?= check
 # of silently dropping it.
 CHART_EXAMPLES := $(patsubst examples/values/%.yaml,%,$(wildcard examples/values/*.yaml))
 CHART_ORPHAN_CONFIGS := $(filter-out $(addprefix examples/config/,$(addsuffix .yaml,$(CHART_EXAMPLES))),$(wildcard examples/config/*.yaml))
-KUBERNETES_VERSIONS := 1.31.0 1.36.0 1.37.0
+KUBERNETES_VERSIONS := 1.31.0 1.36.0 1.37.0 1.38.0
 
 # kubeconform downloads a schema per kind and version. The schemas are pinned to
 # one commit of yannh/kubernetes-json-schema, so a tag moving under the upstream
 # `master` branch cannot change what CI validated against, and a local cache
 # makes a warm run work offline. CI caches the same directory.
 KUBECONFORM_CACHE ?= $(HOME)/.cache/kubeconform
-KUBECONFORM_SCHEMAS := 8f3a9bddccbbf525cf0ec3580f752659011e1fa8
+KUBECONFORM_SCHEMAS := d1c4696e4196b30341bd6831f1eaead0585ce936
 KUBECONFORM_SCHEMA_LOCATION := https://raw.githubusercontent.com/yannh/kubernetes-json-schema/$(KUBECONFORM_SCHEMAS)/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json
 
 # The chart tests validate with the same pinned schemas and cache as the chart

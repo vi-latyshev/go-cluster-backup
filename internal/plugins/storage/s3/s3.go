@@ -33,6 +33,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/configuration"
@@ -274,6 +275,24 @@ func (s *Storage) storageClass(p storage.Purpose) types.StorageClass {
 	return types.StorageClass(s.cfg.StorageClass)
 }
 
+// enforceContentLength restores the declared size after serialization, because
+// the SDK overwrites it with a seekable body's own length.
+func enforceContentLength(size int64) func(*s3.Options) {
+	return func(o *s3.Options) {
+		o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Serialize.Insert(middleware.SerializeMiddlewareFunc("EnforceContentLength",
+				func(ctx context.Context, in middleware.SerializeInput, next middleware.SerializeHandler) (
+					middleware.SerializeOutput, middleware.Metadata, error,
+				) {
+					if req, ok := in.Request.(*smithyhttp.Request); ok {
+						req.ContentLength = size
+					}
+					return next.HandleSerialize(ctx, in)
+				}), "OperationSerializer", middleware.After)
+		})
+	}
+}
+
 // putSingle sends the whole object in one request — the only path that can be
 // checked against the request's own md5 later, because a single-part PutObject
 // returns the object's md5 as its ETag. A body shorter than ContentLength fails
@@ -288,7 +307,7 @@ func (s *Storage) putSingle(ctx context.Context, c *s3.Client, full string, size
 		Body:          body,
 		ContentLength: aws.Int64(size),
 		StorageClass:  class,
-	})
+	}, enforceContentLength(size))
 	if err != nil {
 		return s.classify(ctx, err, "put "+full)
 	}
