@@ -114,7 +114,7 @@ func (s *Storage) PutPart(ctx context.Context, session storage.MultipartSession,
 		PartNumber:    aws.Int32(part.Number),
 		Body:          part.Body,
 		ContentLength: aws.Int64(part.Size),
-	})
+	}, enforceContentLength(part.Size))
 	if err != nil {
 		return storage.PartResult{}, s.classify(ctx, err, fmt.Sprintf("upload part %d of %s", part.Number, full))
 	}

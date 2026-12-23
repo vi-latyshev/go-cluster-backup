@@ -6,17 +6,17 @@ and `docs/restore.md`. This guide governs work; `CONTRIBUTING.md` covers plugins
 
 ## Tech Stack
 
-- **Language:** Go 1.27.5, module `github.com/vi-latyshev/go-cluster-backup`.
-  The Makefile derives `GOTOOLCHAIN` from go.mod. Separate `tools/go.mod` pins
-  lint/vulnerability/chart tools and Helm v4, never linked into the binary.
-  Targets/tests use `go tool`, never Helm from `PATH`. Tidy with
-  `cd tools && go mod tidy`, never root `-modfile`.
+- **Language:** Go, module `github.com/vi-latyshev/go-cluster-backup`. The
+  Makefile derives `GOTOOLCHAIN` from the version pinned in `go.mod`. Separate
+  `tools/go.mod` pins lint/vulnerability/chart tools and Helm v4, never linked
+  into the binary. Targets/tests use `go tool`, never Helm from `PATH`. Tidy
+  with `cd tools && go mod tidy`, never root `-modfile`.
 - **Config:** `internal/plugins/configuration` converts YAML to JSON with
   `go.yaml.in/yaml/v4`; domain code and plugins use JSON. The webhook also reads
   YAML but sends JSON for `body_format: yaml`. `internal/plugins/kubeapi` is
   standard-library-only.
-- **Image:** `docker.io/library/golang:1.27.5-alpine` cross-compiles from the
-  build platform into `docker.io/library/alpine:3.25.0`, with
+- **Image:** `Dockerfile` cross-compiles on the build platform from the pinned
+  `golang` Alpine builder into the pinned `alpine` runtime, with
   `postgresql17-client` through `postgresql19-client`, `redis`, `sqlite`,
   `tzdata`, `ca-certificates`. The `client_dirs` defaults name
   `/usr/libexec/postgresql19` down to `17`. The build prints every suite's
@@ -462,7 +462,7 @@ make lint        # rules, app/tools lint, then the hard `//nolint` grep gate
 make rules       # structural plugin rules and generated freshness
 make generate    # regenerate full/hostless composition and the Floor manifest
 make vuln        # govulncheck, pinned in tools/go.mod
-make chart       # helm lint --strict, kubeconform (1.31, 1.36 and 1.37), helm-docs drift
+make chart       # helm lint --strict, kubeconform (Makefile KUBERNETES_VERSIONS), helm-docs drift
 make docs        # regenerate charts/go-cluster-backup/README.md from values.yaml
 make e2e         # k3d end-to-end suite: E2E_IMAGE=<image in the local docker daemon>
 make image       # docker build -t go-cluster-backup .

@@ -22,9 +22,9 @@ import (
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/processor/zstd"
 )
 
-// levels are the four the library's EncoderLevel defines; every one is
+// levels are the five the library's EncoderLevel defines; every one is
 // selectable from this config.
-var levels = []string{"fastest", "default", "better", "best"}
+var levels = []string{"fastest", "default", "better", "best", "ultra"}
 
 func testRegistry(t *testing.T) *instances.Registry {
 	t.Helper()

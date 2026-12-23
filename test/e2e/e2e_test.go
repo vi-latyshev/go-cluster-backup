@@ -91,7 +91,7 @@ func kubeconfigFingerprint() string {
 
 // The k3s image the cluster runs. Pinned by tag and digest: the tool's primary
 // target is k3s, and an unpinned node is an unpinned target.
-const defaultK3sImage = "rancher/k3s:v1.37.3-k3s1@sha256:80bfd663457d6bab8f12c97a6023bd681ceca2a3e9de8279e995665a33a2b956"
+const defaultK3sImage = "rancher/k3s:v1.37.4-k3s1@sha256:df13d70f3ae9f8b4fc60516ef6c78d6f7da7367e41016611ed9a7f2e9b804f9a"
 
 // setup reads the environment and prepares the cluster. The suite creates the
 // cluster itself when it is missing, so a local run and a CI run use the same

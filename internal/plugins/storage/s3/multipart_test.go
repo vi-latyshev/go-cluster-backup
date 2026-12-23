@@ -68,6 +68,29 @@ func TestMultipartConformance(t *testing.T) {
 	})
 }
 
+// TestPutPartTruncatedBodyIsRejected: a seekable part body shorter than the
+// part's declared size must fail instead of sending a short part the service
+// accepts as complete. The SDK overwrites the declared ContentLength with the
+// body's own length unless the request keeps the part size.
+func TestPutPartTruncatedBodyIsRejected(t *testing.T) {
+	for _, mode := range []string{"when_required", "when_supported"} {
+		t.Run(mode, func(t *testing.T) {
+			s, _ := newStorage(t, func(raw map[string]any) {
+				raw["part_bytes"] = testPartBytes
+				raw["request_checksum"] = mode
+			})
+			mu := capabilityOf(t, s)
+			session := beginUpload(t, mu, "short-part.bin", 2*testPartBytes)
+			_, err := mu.PutPart(context.Background(), session, storage.Part{
+				Number: 1, Size: 100, Body: strings.NewReader("too short"),
+			})
+			if err == nil {
+				t.Fatal("a part shorter than its declared size was accepted")
+			}
+		})
+	}
+}
+
 // TestMultipartSmallObjectIsThePluginsUnsupported: an object that fits one part
 // is answered with errors.ErrUnsupported and no request at all — transfer then
 // stores it with a single Put.

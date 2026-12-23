@@ -81,6 +81,14 @@
         "(?<depName>prom/prometheus):(?<currentValue>[^@\"]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
       ],
       "datasourceTemplate": "docker"
+    },
+    {
+      "managerFilePatterns": [".commitlint.yaml"],
+      "matchStrings": [
+        "min-version: (?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ],
+      "depNameTemplate": "github.com/conventionalcommit/commitlint",
+      "datasourceTemplate": "go"
     }
   ],
   "packageRules": [
@@ -102,8 +110,8 @@
       "enabled": true
     },
     {
-      "matchManagers": ["gomod"],
-      "matchFileNames": ["tools/**"],
+      "matchManagers": ["gomod", "custom.regex"],
+      "matchFileNames": ["tools/**", ".commitlint.yaml"],
       "groupName": "go tools"
     },
     {
@@ -115,7 +123,8 @@
       "matchDatasources": ["golang-version", "docker"],
       "matchPackageNames": ["go", "docker.io/library/golang"],
       "groupName": "go toolchain",
-      "rangeStrategy": "bump"
+      "rangeStrategy": "bump",
+      "semanticCommitType": "fix"
     },
     {
       "matchManagers": ["custom.regex"],
@@ -140,7 +149,8 @@
     },
     {
       "matchDepTypes": ["pinEchoServer"],
-      "allowedVersions": "/^[0-9]+$/"
+      "allowedVersions": "/^[0-9]+$/",
+      "separateMajorMinor": false
     },
     {
       "matchManagers": ["github-actions"],
@@ -154,6 +164,7 @@
     {
       "matchPackageNames": [
         "moby/buildkit",
+        "docker/buildx",
         "docker.io/library/busybox",
         "k3d-io/k3d",
         "orhun/git-cliff",

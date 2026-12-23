@@ -23,21 +23,22 @@ import (
 // config file states what will really happen, including the numbers the
 // library would otherwise pick.
 type Config struct {
-	// Level is one of the four the library's EncoderLevel type defines —
-	// "fastest", "default", "better", "best" — not a zstd CLI level. The
-	// library maps CLI levels onto those four (level < 3 is fastest, 3..5
-	// default, 6..9 better, 10+ best), and a CLI number here would promise a
-	// distinction the library does not make; the field doc names each level's
-	// CLI equivalent instead.
-	Level string `json:"level" required:"true" doc:"the library's encoder level: \"fastest\" (zstd CLI 1-2), \"default\" (CLI 3-5), \"better\" (CLI 6-9), \"best\" (CLI 10+); a CLI number is not accepted because the library collapses all of them onto these four; \"fastest\" and \"default\" are different heuristics, not points on one scale, and \"better\" was smallest on every measured dump at 1.3-2.3x the cheapest level's CPU"`
-	// Concurrency is the number of encoder/decoder goroutines; memory scales
-	// with the window times this value.
-	Concurrency int `json:"concurrency" doc:"encoder and decoder goroutines; encoder memory is roughly window_bytes times this number, decoder memory roughly decode_window_bytes times it; above 1 it overlaps encoding with reading and writing, the match search inside a frame stays serial"`
+	// Level is one of the five the library's EncoderLevel type defines —
+	// "fastest", "default", "better", "best", "ultra" — not a zstd CLI level.
+	// The library maps CLI levels onto those five (level < 3 is fastest, 3..5
+	// default, 6..9 better, 10..17 best, 18 or more ultra), and a CLI number
+	// here would promise a distinction the library does not make; the field
+	// doc names each level's CLI equivalent instead.
+	Level string `json:"level" required:"true" doc:"the library's encoder level: \"fastest\" (zstd CLI 1-2), \"default\" (CLI 3-5), \"better\" (CLI 6-9), \"best\" (CLI 10-17), \"ultra\" (CLI 18+, the CLI's -19); a CLI number is not accepted because the library collapses all of them onto these five; \"fastest\" and \"default\" are different heuristics, not points on one scale; \"better\" was smallest on every measured dump at 1.3-2.3x the cheapest level's CPU; \"ultra\" runs 5-40 times slower than \"best\" and keeps about 100 MiB per encoder goroutine plus twice the amount its window exceeds 8 MiB"`
+	// Concurrency is the number of encoder/decoder goroutines; encoder memory
+	// scales with the window times this value, plus a per-goroutine baseline
+	// that dominates at "ultra".
+	Concurrency int `json:"concurrency" doc:"encoder and decoder goroutines; encoder memory is roughly window_bytes times this number plus a per-goroutine baseline (about 100 MiB per goroutine at \"ultra\", plus twice the window above 8 MiB), decoder memory roughly decode_window_bytes times it; above 1 it overlaps encoding with reading and writing, the match search inside a frame stays serial"`
 	// WindowBytes is the maximum back-reference distance: how far back the
 	// compressor may look for a repeated string. Must be a power of two between
 	// 1 KiB and 512 MiB. Raising it buys more compression than raising the
 	// level does, and costs memory in proportion.
-	WindowBytes model.ByteSize `json:"window_bytes" required:"true" doc:"encoder maximum back-reference distance in bytes, a power of two between 1024 and 536870912; memory is roughly this times concurrency, and past 8 MiB a wider window buys little on a database dump"`
+	WindowBytes model.ByteSize `json:"window_bytes" required:"true" doc:"encoder maximum back-reference distance in bytes, a power of two between 1024 and 536870912; memory is roughly this times concurrency, plus a per-goroutine baseline (at \"ultra\" about 100 MiB each plus twice the window above 8 MiB), and past 8 MiB a wider window buys little on a database dump"`
 	// DecodeWindowBytes is the decoder's own ceiling, stated separately on
 	// purpose: a restore decodes objects written weeks earlier with the window
 	// recorded in their manifests, so it must not follow a later reduction of
@@ -51,7 +52,7 @@ var _ configuration.Validator = Config{}
 
 func (c Config) Validate() error {
 	if ok, _ := zstd.EncoderLevelFromString(c.Level); !ok {
-		return fmt.Errorf("level %q is not a library encoder level (fastest, default, better, best)", c.Level)
+		return fmt.Errorf("level %q is not a library encoder level (fastest, default, better, best, ultra)", c.Level)
 	}
 	if c.Concurrency < 1 {
 		return fmt.Errorf("concurrency must be at least 1, got %d", c.Concurrency)

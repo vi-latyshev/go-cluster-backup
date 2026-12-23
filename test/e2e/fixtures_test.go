@@ -23,21 +23,21 @@ import (
 // same index. The load path carries a tag, not a digest, so each pin is pulled
 // by digest and re-tagged with pinnedTag before the cluster ever sees it.
 const (
-	pinPostgres   = "postgres:18.7-alpine3.25@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58"
-	pinRedis      = "redis:8.12.2-alpine@sha256:1393c3a0ca1888254b6129002eec13320610ba7ca96932c8681d2ecf0cfd4740"
-	pinSeaweedFS  = "chrislusf/seaweedfs:4.57@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f"
-	pinEchoServer = "mendhak/http-https-echo:43@sha256:c4a81744e620ad3cfbffa97374c9c0e545bb3d132b07ebc7745cce6ddee745a1"
+	pinPostgres   = "postgres:18.7-alpine3.25@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
+	pinRedis      = "redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2"
+	pinSeaweedFS  = "chrislusf/seaweedfs:4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef"
+	pinEchoServer = "mendhak/http-https-echo:44@sha256:9abf3b5a73470a0d2edc3388d0122e88072af754d000ae7edfb04c5012fb6e7b"
 
 	// The two PostgreSQL majors the bounded client-compatibility scenario runs:
 	// the oldest and newest majors the image ships clients for. The main suite
 	// runs the current major (18).
-	pinPostgres17 = "postgres:17.12-alpine3.25@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"
-	pinPostgres19 = "postgres:19.0-alpine3.25@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89"
+	pinPostgres17 = "postgres:17.12-alpine3.25@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325"
+	pinPostgres19 = "postgres:19.0-alpine3.25@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8"
 )
 
 // pinnedTag is the tag a pin is loaded under: the repository plus the first 12
-// hex of its digest, e.g. postgres:18.7-alpine3.25@sha256:160c… becomes
-// postgres:e2e-160c9d77c84f. The version tag anchors the pin to its release and
+// hex of its digest, e.g. postgres:18.7-alpine3.25@sha256:8b91… becomes
+// postgres:e2e-8b91ad9fee48. The version tag anchors the pin to its release and
 // never reaches the local name; the name is derived from the pin's repository
 // and digest, never hand-written, so a pin and its tag cannot drift.
 func pinnedTag(ref string) string {
