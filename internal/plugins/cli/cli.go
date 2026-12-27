@@ -33,6 +33,11 @@ type Options struct {
 	// dependency graph and the compiled schema all read it. A build without it
 	// still has the factory registry, but no selection and no graph to judge.
 	Loader *loader.Registry
+	// Selection is the loader selection computed by loader.Main before invoking
+	// a role, carrying any SelectorService failure or refusal problems into
+	// diagnostic commands. Zero when a caller invokes Main directly without
+	// loader.Main; baseSelection treats that as all compiled plugins active.
+	Selection loader.Selection
 	// Factories is the composition root's one factory registry: every command
 	// reads the types registered there, and the command layer never builds a
 	// second one.
@@ -88,7 +93,9 @@ func hostRole(opts Options, name, command string, isDefault, diagnostic bool) lo
 			if command != "" {
 				args = append([]string{command}, args...)
 			}
-			return Main(ctx, opts, args, s.Stdout, s.Stderr)
+			o := opts
+			o.Selection = s.Selection
+			return Main(ctx, o, args, s.Stdout, s.Stderr)
 		},
 		Disabled: func(s loader.Session) int {
 			writef(s.Stderr, "%s: role %q is disabled: the cli plugin is not active\n", opts.Program, name)
@@ -241,7 +248,15 @@ func failure(stderr io.Writer, program, command string, err error) int {
 // complete refuses to close — its clients may still be in use — and that refusal
 // is diagnostic too.
 func closeAssembly(ctx context.Context, e interface{ Close(context.Context) error }, log *slog.Logger) {
-	if err := e.Close(ctx); err != nil {
+	cctx := context.WithoutCancel(ctx)
+	if scoped, ok := e.(interface {
+		CloseContext(context.Context) (context.Context, context.CancelFunc)
+	}); ok {
+		var cancel context.CancelFunc
+		cctx, cancel = scoped.CloseContext(ctx)
+		defer cancel()
+	}
+	if err := e.Close(cctx); err != nil {
 		// The reason is part of the line, not a debug attribute: a refused close
 		// is exactly the line an operator reads at the default level.
 		log.Warn("closing plugins: " + err.Error())

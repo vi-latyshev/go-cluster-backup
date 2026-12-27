@@ -711,6 +711,7 @@ func TestNotifierFailureVerdict(t *testing.T) {
 						"url": srv.URL, "method": "POST", "headers": map[string]string{},
 						"body_format": "text", "timeout": "5s", "success_status": []int{200},
 						"max_response_bytes": 512, "events": events, "payload": "{{ .Text }}",
+						"ca_file":            "",
 						"endpoint_templates": false, // literal endpoint: the pre-template behaviour
 					}}
 				default:
@@ -1063,7 +1064,7 @@ func TestA8_TheFinishedNotificationFitsItsWindow(t *testing.T) {
 		// deadline must not cut the production they delay.
 		cfg["run"].(map[string]any)["deadline"] = "10m"
 		cfg["run"].(map[string]any)["retry"] = map[string]any{
-			"attempts": 4, "initial_delay": "5s", "max_delay": "40s", "jitter": 0,
+			"attempts": 4, "initial_delay": "5s", "max_delay": "40s", "jitter": 0, "max_retry_after": "2m",
 		}
 		e := w.newAssembly(t, cfg)
 
@@ -1117,7 +1118,7 @@ func TestA9_TheOwnPendingMarkIsRemovedInsideTheWindow(t *testing.T) {
 		// deadline must not cut the production they delay.
 		cfg["run"].(map[string]any)["deadline"] = "10m"
 		cfg["run"].(map[string]any)["retry"] = map[string]any{
-			"attempts": 4, "initial_delay": "5s", "max_delay": "40s", "jitter": 0,
+			"attempts": 4, "initial_delay": "5s", "max_delay": "40s", "jitter": 0, "max_retry_after": "2m",
 		}
 		e := w.newAssembly(t, cfg)
 
@@ -1166,7 +1167,7 @@ func TestA10_TheReserveIsClippedToHalfTheWindow(t *testing.T) {
 		// deadline must not cut the production they delay.
 		cfg["run"].(map[string]any)["deadline"] = "10m"
 		cfg["run"].(map[string]any)["retry"] = map[string]any{
-			"attempts": 4, "initial_delay": "5s", "max_delay": "40s", "jitter": 0,
+			"attempts": 4, "initial_delay": "5s", "max_delay": "40s", "jitter": 0, "max_retry_after": "2m",
 		}
 		var logBuf bytes.Buffer
 		e := newAssemblyLogged(t, w, cfg, &logBuf)

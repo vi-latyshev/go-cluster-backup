@@ -828,7 +828,7 @@ func (e *Workflow) collectArtifacts(ctx context.Context, checks failedChecks, sc
 			}
 			// The rule's pipeline: the processor instance names it wrote, resolved
 			// against this config's processors.
-			procs, refs, pipelineErr := e.resolvePipeline(ctx, "/discoveries/"+db.name+"/pipeline", f.Pipeline)
+			procs, refs, pipelineErr := e.resolvePipeline(ctx, string(jsontext.Pointer("/discoveries").AppendToken(db.name).AppendToken("pipeline")), f.Pipeline)
 			plan.pipeline, plan.refs, plan.steps = pipelineName(refs), refs, stepsOf(e.processorTypes, refs, procs)
 			if plan.problem == nil && pipelineErr != nil {
 				plan.problem = pipelineErr

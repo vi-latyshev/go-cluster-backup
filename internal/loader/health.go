@@ -13,8 +13,8 @@ import (
 // problem: it joins the effective floor closure and is mandatory like its
 // dependent. The result is sorted, so two reports of the same registry read
 // alike. It performs no I/O and changes nothing.
-func Health(r *Registry) []string {
-	problems := slices.Clone(r.selectionProblems)
+func Health(r *Registry, sel Selection) []string {
+	problems := slices.Clone(sel.problems)
 	for _, id := range r.order {
 		deps, _ := Dependencies(r, id)
 		for _, dep := range deps {
@@ -39,11 +39,12 @@ func Health(r *Registry) []string {
 			}
 		}
 	}
+	active := r.activePredicate(sel)
 	for _, name := range slices.Sorted(maps.Keys(r.kinds)) {
-		problems = append(problems, r.kinds[name].(checked).problems(r.isActive)...)
+		problems = append(problems, r.kinds[name].(checked).problems(active)...)
 	}
 	for _, name := range slices.Sorted(maps.Keys(r.services)) {
-		problems = append(problems, r.services[name].(checked).problems(r.isActive)...)
+		problems = append(problems, r.services[name].(checked).problems(active)...)
 	}
 	slices.Sort(problems)
 	return problems

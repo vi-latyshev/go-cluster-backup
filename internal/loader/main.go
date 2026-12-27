@@ -32,16 +32,16 @@ func Main(ctx context.Context, o Options) int {
 			return 1
 		}
 	}
+	sel := AllActive(r)
 	selector, problem := selectionProvider(r)
 	if problem != "" {
-		r.selectionProblems = append(r.selectionProblems, problem)
-	}
-	if selector != nil {
+		sel = sel.withProblem(problem)
+	} else if selector != nil {
 		disabled, err := selector.Disabled(ctx)
 		if err != nil {
-			r.selectionProblems = append(r.selectionProblems, fmt.Sprintf("selection: %v", err))
+			sel = sel.withProblem(fmt.Sprintf("selection: %v", err))
 		} else {
-			ApplySelection(r, disabled)
+			sel, _ = ResolveSelection(r, disabled)
 		}
 	}
 	role, args := pickRole(r, o.Args)
@@ -49,17 +49,17 @@ func Main(ctx context.Context, o Options) int {
 		o.fail("loader: no default role is registered")
 		return 1
 	}
-	session := o.session(r, args)
-	if problems := Health(r); len(problems) > 0 && !role.spec.Diagnostic {
+	session := o.session(r, sel, args)
+	if problems := Health(r, sel); len(problems) > 0 && !role.spec.Diagnostic {
 		for _, problem := range problems {
 			o.fail("loader: %s", problem)
 		}
 		return 1
 	}
-	if !r.isActive(role.owner) {
+	if !sel.Active(role.owner) {
 		return role.spec.Disabled(session)
 	}
-	return runRole(ctx, r.hooksFor(role.spec.Name), role.spec.Run, session)
+	return runRole(ctx, r.hooksFor(role.spec.Name, sel), role.spec.Run, session)
 }
 
 func pickRole(r *Registry, args []string) (*roleEntry, []string) {
@@ -71,7 +71,7 @@ func pickRole(r *Registry, args []string) (*roleEntry, []string) {
 	return r.def, args
 }
 
-func (o Options) session(r *Registry, args []string) Session {
+func (o Options) session(r *Registry, sel Selection, args []string) Session {
 	stdin := o.Stdin
 	if stdin == nil {
 		stdin = strings.NewReader("")
@@ -84,7 +84,7 @@ func (o Options) session(r *Registry, args []string) Session {
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	return Session{Registry: r, Args: args, Stdin: stdin, Stdout: stdout, Stderr: stderr}
+	return Session{Registry: r, Selection: sel, Args: args, Stdin: stdin, Stdout: stdout, Stderr: stderr}
 }
 
 func (o Options) fail(format string, args ...any) {

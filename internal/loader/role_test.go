@@ -165,7 +165,7 @@ func TestOnRoleAcceptsEveryValidPhase(t *testing.T) {
 		}
 		return loader.OnRole(r, "host", loader.Lifecycle{Start: phase, Quiesce: phase, Stop: phase})
 	})
-	if problems := loader.Health(r); len(problems) != 0 {
+	if problems := loader.Health(r, loader.AllActive(r)); len(problems) != 0 {
 		t.Fatalf("Health = %v, want a valid lifecycle", problems)
 	}
 }
@@ -203,6 +203,6 @@ func TestRolesListsEveryProvider(t *testing.T) {
 		}
 	}
 	check("before selection")
-	loader.ApplySelection(r, []string{"worker"})
+	loader.ResolveSelection(r, []string{"worker"})
 	check("after disabling the owner")
 }

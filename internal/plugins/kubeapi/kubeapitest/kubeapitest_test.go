@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -210,18 +211,32 @@ func TestRecordedTokensAndSetToken(t *testing.T) {
 	s := New(t)
 	opts := s.Connection(t, "GCB_TEST_HOST", "GCB_TEST_PORT")
 	s.AddPod(`{"metadata":{"name":"a","namespace":"ns"},"status":{"phase":"Running"}}`)
-	req, err := http.NewRequest(http.MethodGet, s.srv.URL+"/api/v1/pods", nil)
-	if err != nil {
-		t.Fatal(err)
+	s.AddNode(`{"metadata":{"name":"n1"}}`)
+	s.AddJob(`{"metadata":{"name":"j1","namespace":"ns"}}`)
+	for _, tc := range []struct {
+		path  string
+		token string
+	}{
+		{"/api/v1/pods", "from-the-wire"},
+		{"/api/v1/namespaces/ns/pods/a", "pod-token"},
+		{"/api/v1/nodes/n1", "node-token"},
+		{"/apis/batch/v1/namespaces/ns/jobs/j1", "job-token"},
+		{"/api/v1/nonexistent", "notfound-token"},
+	} {
+		req, err := http.NewRequest(http.MethodGet, s.srv.URL+tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		resp, err := s.srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
 	}
-	req.Header.Set("Authorization", "Bearer from-the-wire")
-	resp, err := s.srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if len(s.Tokens) != 1 || s.Tokens[0] != "from-the-wire" {
-		t.Fatalf("tokens = %v", s.Tokens)
+	want := []string{"from-the-wire", "pod-token", "node-token", "job-token", "notfound-token"}
+	if !slices.Equal(s.Tokens, want) {
+		t.Fatalf("tokens = %v, want %v", s.Tokens, want)
 	}
 	SetToken(t, opts, "rewritten")
 	content, err := os.ReadFile(opts.TokenFile)
@@ -270,10 +285,14 @@ func TestDelayReleasesOnCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/pods", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer canceled-token")
 	s0.delayed(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true })).
 		ServeHTTP(httptest.NewRecorder(), req)
 	if reached {
 		t.Fatal("a cancelled request reached the handler through the delay")
+	}
+	if len(s0.Tokens) != 0 {
+		t.Fatalf("a cancelled request recorded tokens %v", s0.Tokens)
 	}
 
 	s := New(t)
@@ -340,6 +359,18 @@ func TestFieldSelectorsRefusedPerResource(t *testing.T) {
 	code, body = get(t, s, "/api/v1/pods?fieldSelector=spec.nodeName%3Dnode1")
 	if code != http.StatusBadRequest || !strings.Contains(message(t, body), `"spec.nodeName" is not a known field selector`) {
 		t.Fatalf("pod with an unimplemented selector = %d: %s", code, body)
+	}
+	s.AddJob(`{"metadata":{"name":"j1","namespace":"ns"}}`)
+	s.AddJob(`{"metadata":{"name":"j2","namespace":"ns"}}`)
+	if items, _ = list(t, s, "/apis/batch/v1/namespaces/ns/jobs?fieldSelector=metadata.name%3Dj1"); len(items) != 1 {
+		t.Fatalf("job with a metadata.name selector returned %d items", len(items))
+	}
+	if items, _ = list(t, s, "/apis/batch/v1/namespaces/ns/jobs?fieldSelector=metadata.namespace%3Dns"); len(items) != 2 {
+		t.Fatalf("job with a metadata.namespace selector returned %d items", len(items))
+	}
+	code, body = get(t, s, "/apis/batch/v1/namespaces/ns/jobs?fieldSelector=status.phase%3DRunning")
+	if code != http.StatusBadRequest || !strings.Contains(message(t, body), `"status.phase" is not a known field selector`) {
+		t.Fatalf("job with a status.phase selector = %d: %s", code, body)
 	}
 }
 

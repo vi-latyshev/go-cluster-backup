@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"encoding/json/jsontext"
@@ -115,22 +116,6 @@ const (
 // Roles is the compiled role table: which plugin IDs provide each role. The
 // loader owns it; the configuration layer only reads it.
 type Roles map[Role][]string
-
-// Active is the resolved selection: every compiled plugin ID with the
-// deployment's bundles and disabled list applied. Its zero value enables
-// everything, which is what a configuration without a plugins root means.
-type Active struct {
-	ids map[string]bool
-}
-
-// Enabled reports whether one plugin ID is active. An ID the compiled set does
-// not carry is not active.
-func (a Active) Enabled(id string) bool {
-	if a.ids == nil {
-		return true
-	}
-	return a.ids[id]
-}
 
 // Bundle is one named selection a distribution compiles in. Applying a bundle
 // turns off every plugin it names; a deployment turns a plugin back on by
@@ -246,11 +231,10 @@ func SelectionEffects(validBundles, validDisabled []SelectionRef, table []Bundle
 // Select resolves the deployment's selection against the compiled plugin set.
 // Every bundle is applied in the order listed, then the disabled list; an
 // unknown bundle, an unknown plugin ID and a repeated entry are errors, so a
-// typo never silently leaves a plugin on. The returned Active still carries
-// every compiled ID — an invalid selection fails the caller closed, it never
-// grants work. The entry rules are CheckSelection's; this method adds the
-// compiled table's own integrity check and the effects.
-func (p *Plugins) Select(compiled []string, bundles []Bundle) (Active, []error) {
+// typo never silently leaves a plugin on. The returned list holds the requested
+// disabled IDs in selection order. The entry rules are CheckSelection's; this
+// method adds the compiled table's own integrity check and the effects.
+func (p *Plugins) Select(compiled []string, bundles []Bundle) ([]string, []error) {
 	var errs []error
 	compiledSet := make(map[string]bool, len(compiled))
 	for _, id := range compiled {
@@ -274,26 +258,7 @@ func (p *Plugins) Select(compiled []string, bundles []Bundle) (Active, []error) 
 	bundleRefs, disabledRefs := p.SelectionRefs()
 	validBundles, validDisabled, selErrs := CheckSelection(bundleRefs, disabledRefs, compiled, names)
 	errs = append(errs, selErrs...)
-	off := map[string]bool{}
-	for _, id := range SelectionEffects(validBundles, validDisabled, bundles) {
-		off[id] = true
-	}
-	active := Active{ids: make(map[string]bool, len(compiled))}
-	for _, id := range compiled {
-		active.ids[id] = !off[id]
-	}
-	return active, errs
-}
-
-// ActiveFrom builds the resolved selection from the effective active set — the
-// plugin IDs the loader keeps after it applies the deployment's disabled list
-// and its own floor and dependency rules.
-func ActiveFrom(ids []string) Active {
-	active := Active{ids: make(map[string]bool, len(ids))}
-	for _, id := range ids {
-		active.ids[id] = true
-	}
-	return active
+	return SelectionEffects(validBundles, validDisabled, bundles), errs
 }
 
 // Bundles is the compiled bundle table of one distribution: the named
@@ -356,9 +321,9 @@ func validateBundles(bundles []Bundle) error {
 // and returns the effective set plus every problem. Any error means the caller
 // refuses all operational work before the first call; a refused disable never
 // narrows the set.
-func Resolve(cfg *Config, lr *loader.Registry) (Active, []error) {
+func Resolve(cfg *Config, lr *loader.Registry) (loader.Selection, []error) {
 	if lr == nil {
-		return Active{}, []error{errors.New("the compiled loader registry is required: without it no selection exists")}
+		return loader.Selection{}, []error{errors.New("the compiled loader registry is required: without it no selection exists")}
 	}
 	plugins := loader.Plugins(lr)
 	compiled := make([]string, 0, len(plugins))
@@ -369,17 +334,12 @@ func Resolve(cfg *Config, lr *loader.Registry) (Active, []error) {
 	if cfg != nil {
 		root = cfg.Plugins
 	}
-	requested, errs := root.Select(compiled, loader.All(lr, Bundles))
-	disabled := make([]string, 0, len(compiled))
-	for _, id := range compiled {
-		if !requested.Enabled(id) {
-			disabled = append(disabled, id)
-		}
-	}
-	for _, problem := range loader.ApplySelection(lr, disabled) {
+	disabled, errs := root.Select(compiled, loader.All(lr, loader.Selection{}, Bundles))
+	sel, problems := loader.ResolveSelection(lr, disabled)
+	for _, problem := range problems {
 		errs = append(errs, errors.New(problem))
 	}
-	return ActiveFrom(loader.ActiveIDs(lr)), errs
+	return sel, errs
 }
 
 // RolesFrom inverts the loader's owner-to-roles table into the role-to-providers
@@ -390,8 +350,9 @@ func RolesFrom(lr *loader.Registry) Roles {
 		return nil
 	}
 	out := Roles{}
-	for owner, roles := range loader.Roles(lr) {
-		for _, role := range roles {
+	rolesByOwner := loader.Roles(lr)
+	for _, owner := range sortedKeys(rolesByOwner) {
+		for _, role := range rolesByOwner[owner] {
 			out[Role(role)] = append(out[Role(role)], owner)
 		}
 	}
@@ -419,13 +380,13 @@ func (c *Config) RequiredRoles() []Role {
 // a single active provider. The check is offline: a role is available when a
 // compiled plugin providing it survives the selection, never when a command
 // happens to run.
-func (c *Config) CheckRoles(active Active, roles Roles) []error {
+func (c *Config) CheckRoles(sel loader.Selection, roles Roles) []error {
 	var errs []error
 	for _, role := range c.RequiredRoles() {
 		providers := roles[role]
 		available := false
 		for _, id := range providers {
-			if active.Enabled(id) {
+			if sel.Active(id) {
 				available = true
 				break
 			}
@@ -516,7 +477,7 @@ func (c *Config) Validate() error {
 		}
 		for i, name := range r.StorageOrder {
 			if _, ok := c.Storages[name]; !ok {
-				errs = append(errs, fmt.Errorf("/restore/storage_order/%d: unknown storage %q (known: %v)", i, name, sortedKeys(c.Storages)))
+				errs = append(errs, fmt.Errorf("%s: unknown storage %q (known: %v)", Pointer("restore", "storage_order", strconv.Itoa(i)), name, sortedKeys(c.Storages)))
 			}
 		}
 		if r.UnclassifiedError != pluginerrors.ClassTransient && r.UnclassifiedError != pluginerrors.ClassPermanent {
@@ -539,17 +500,18 @@ func (c *Config) Validate() error {
 	for _, name := range sortedKeys(c.Storages) {
 		si := c.Storages[name]
 		if si.MaxTotalBytes < 0 {
-			errs = append(errs, fmt.Errorf("/storages/%s/max_total_bytes must not be negative: %d", name, si.MaxTotalBytes))
+			errs = append(errs, fmt.Errorf("%s must not be negative: %d", Pointer("storages", name, "max_total_bytes"), si.MaxTotalBytes))
 		}
 		if si.CallParallelism < 1 {
-			errs = append(errs, fmt.Errorf("/storages/%s/call_parallelism must be at least 1, got %d", name, si.CallParallelism))
+			errs = append(errs, fmt.Errorf("%s must be at least 1, got %d", Pointer("storages", name, "call_parallelism"), si.CallParallelism))
 		}
-		for kind, rt := range si.Retention {
+		for _, kind := range sortedKeys(si.Retention) {
+			rt := si.Retention[kind]
 			if rt == nil || rt.Type == "" {
-				errs = append(errs, fmt.Errorf("/storages/%s/retention/%s/type is empty", name, kind))
+				errs = append(errs, fmt.Errorf("%s is empty", Pointer("storages", name, "retention", kind, "type")))
 			}
 			if !model.RunKind(kind).Valid() {
-				errs = append(errs, fmt.Errorf("/storages/%s/retention/%s: unknown run kind (known: %s, %s)", name, kind, model.RunKindScheduled, model.RunKindManual))
+				errs = append(errs, fmt.Errorf("%s: unknown run kind (known: %s, %s)", Pointer("storages", name, "retention", kind), model.RunKindScheduled, model.RunKindManual))
 			}
 		}
 	}
@@ -564,11 +526,12 @@ func (c *Config) Validate() error {
 func (p *Plugins) validate() []error {
 	var errs []error
 	for _, id := range sortedKeys(p.Config) {
+		at := Pointer("plugins", "config", id)
 		if !ValidID(id) {
-			errs = append(errs, fmt.Errorf("/plugins/config/%s: not a plugin ID (a factory kind/type of a known kind, or a stable name); kinds: %v", id, knownKinds()))
+			errs = append(errs, fmt.Errorf("%s: not a plugin ID (a factory kind/type of a known kind, or a stable name); kinds: %v", at, knownKinds()))
 			continue
 		}
-		errs = append(errs, CheckNulls(p.Config[id], "/plugins/config/"+id)...)
+		errs = append(errs, CheckNulls(p.Config[id], at)...)
 	}
 	return errs
 }
@@ -595,13 +558,14 @@ func validateSources(sources map[string]SourceInstance, path string) []error {
 	var errs []error
 	for _, name := range sortedKeys(sources) {
 		s := sources[name]
-		errs = append(errs, validateArtifact(s.Artifact, path+"/"+name+"/artifact")...)
+		srcPath := AppendPointer(path, name)
+		errs = append(errs, validateArtifact(s.Artifact, AppendPointer(srcPath, "artifact"))...)
 		if s.RateLimit < 0 {
-			errs = append(errs, fmt.Errorf("%s/%s/rate_limit must not be negative: %d", path, name, s.RateLimit))
+			errs = append(errs, fmt.Errorf("%s must not be negative: %d", AppendPointer(srcPath, "rate_limit"), s.RateLimit))
 		}
 		for i, ref := range s.Pipeline {
 			if ref == "" {
-				errs = append(errs, fmt.Errorf("%s/%s/pipeline/%d is empty; an empty pipeline is written as []", path, name, i))
+				errs = append(errs, fmt.Errorf("%s is empty; an empty pipeline is written as []", AppendPointer(srcPath, "pipeline", strconv.Itoa(i))))
 			}
 		}
 	}
@@ -611,16 +575,19 @@ func validateSources(sources map[string]SourceInstance, path string) []error {
 func validateRetry(rt RetryConfig, path string) []error {
 	var errs []error
 	if rt.Attempts < 1 {
-		errs = append(errs, fmt.Errorf("%s/attempts must be at least 1, got %d", path, rt.Attempts))
+		errs = append(errs, fmt.Errorf("%s must be at least 1, got %d", AppendPointer(path, "attempts"), rt.Attempts))
 	}
 	if rt.InitialDelay.Std() <= 0 {
-		errs = append(errs, fmt.Errorf("%s/initial_delay must be positive", path))
+		errs = append(errs, fmt.Errorf("%s must be positive", AppendPointer(path, "initial_delay")))
 	}
 	if rt.MaxDelay.Std() < rt.InitialDelay.Std() {
-		errs = append(errs, fmt.Errorf("%s/max_delay must not be smaller than initial_delay", path))
+		errs = append(errs, fmt.Errorf("%s must not be smaller than initial_delay", AppendPointer(path, "max_delay")))
+	}
+	if rt.MaxRetryAfter.Std() < 0 {
+		errs = append(errs, fmt.Errorf("%s must not be negative, got %s", AppendPointer(path, "max_retry_after"), rt.MaxRetryAfter))
 	}
 	if rt.Jitter < 0 || rt.Jitter >= 1 {
-		errs = append(errs, fmt.Errorf("%s/jitter must be in [0, 1), got %v", path, rt.Jitter))
+		errs = append(errs, fmt.Errorf("%s must be in [0, 1), got %v", AppendPointer(path, "jitter"), rt.Jitter))
 	}
 	return errs
 }
@@ -628,16 +595,16 @@ func validateRetry(rt RetryConfig, path string) []error {
 func validateArtifact(a ArtifactConfig, path string) []error {
 	var errs []error
 	if a.Group == "" {
-		errs = append(errs, fmt.Errorf("%s/group is empty", path))
+		errs = append(errs, fmt.Errorf("%s is empty", AppendPointer(path, "group")))
 	}
 	if a.Name == "" {
-		errs = append(errs, fmt.Errorf("%s/name is empty", path))
+		errs = append(errs, fmt.Errorf("%s is empty", AppendPointer(path, "name")))
 	}
 	if a.Importance != model.ImportanceRequired && a.Importance != model.ImportanceBestEffort {
-		errs = append(errs, fmt.Errorf("%s/importance must be \"required\" or \"best_effort\", got %q", path, a.Importance))
+		errs = append(errs, fmt.Errorf("%s must be \"required\" or \"best_effort\", got %q", AppendPointer(path, "importance"), a.Importance))
 	}
 	if a.Sensitivity != model.SensitivityPlain && a.Sensitivity != model.SensitivitySecret {
-		errs = append(errs, fmt.Errorf("%s/sensitivity must be \"plain\" or \"secret\", got %q", path, a.Sensitivity))
+		errs = append(errs, fmt.Errorf("%s must be \"plain\" or \"secret\", got %q", AppendPointer(path, "sensitivity"), a.Sensitivity))
 	}
 	return errs
 }
@@ -696,10 +663,11 @@ type RunConfig struct {
 }
 
 type RetryConfig struct {
-	Attempts     int            `json:"attempts" doc:"attempts per retry loop (including the first)"`
-	InitialDelay model.Duration `json:"initial_delay" doc:"delay before the second attempt"`
-	MaxDelay     model.Duration `json:"max_delay" doc:"cap of the doubling delay"`
-	Jitter       float64        `json:"jitter" doc:"fraction of the delay randomised (0 to 1)"`
+	Attempts      int            `json:"attempts" doc:"attempts per retry loop (including the first)"`
+	InitialDelay  model.Duration `json:"initial_delay" doc:"delay before the second attempt"`
+	MaxDelay      model.Duration `json:"max_delay" doc:"cap of the doubling delay"`
+	MaxRetryAfter model.Duration `json:"max_retry_after" doc:"maximum Retry-After delay honoured before skipping the retry; 0 disables the cap"`
+	Jitter        float64        `json:"jitter" doc:"fraction of the delay randomised (0 to 1)"`
 }
 
 // LayoutConfig holds the key templates. Keys are relative to the plugin's own

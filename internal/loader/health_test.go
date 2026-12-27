@@ -16,7 +16,7 @@ func TestHealthIsEmptyForAValidRegistry(t *testing.T) {
 	})
 	addPlugin(t, r, loader.Spec{ID: "beta", Requires: []string{"alpha"}}, nil)
 	addHostRole(t, r)
-	if problems := loader.Health(r); len(problems) != 0 {
+	if problems := loader.Health(r, loader.AllActive(r)); len(problems) != 0 {
 		t.Fatalf("Health = %q, want a clean registry", problems)
 	}
 }
@@ -41,7 +41,7 @@ func TestHealthReportsIntrinsicProblems(t *testing.T) {
 			return loader.Register(r, unique, seam(id))
 		})
 	}
-	problems := loader.Health(r)
+	problems := loader.Health(r, loader.AllActive(r))
 	for _, want := range []string{
 		`plugin "self" depends on itself`,
 		`plugin "orphan" depends on unregistered plugin "ghost"`,
@@ -71,5 +71,5 @@ func TestHealthReportsCycles(t *testing.T) {
 	addPlugin(t, r, loader.Spec{ID: "left", Requires: []string{"right"}}, nil)
 	addPlugin(t, r, loader.Spec{ID: "right", Requires: []string{"left"}}, nil)
 	addHostRole(t, r)
-	assertContains(t, loader.Health(r), "dependency cycle includes")
+	assertContains(t, loader.Health(r, loader.AllActive(r)), "dependency cycle includes")
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -154,7 +155,7 @@ func TestNewWorldAppliesTheDistribution(t *testing.T) {
 }
 
 // TestSyncLoaderDeclaresALateRegistration: a factory registered after NewWorld
-// is not compiled yet; SyncLoader declares it and resets the selection.
+// is not compiled yet; SyncLoader declares it as a compiled plugin.
 func TestSyncLoaderDeclaresALateRegistration(t *testing.T) {
 	w := newTestWorld(t)
 	if err := instances.Register(w.Registry, source.Kind, instances.FactorySpec[map[string]jsontext.Value, source.Source]{
@@ -166,7 +167,7 @@ func TestSyncLoaderDeclaresALateRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.SyncLoader()
-	if !loader.Active(w.Loader, "source/late") {
+	if !loader.AllActive(w.Loader).Active("source/late") {
 		t.Fatal("the late factory is not a compiled active plugin")
 	}
 	// A second sync sees it compiled and changes nothing.
@@ -566,5 +567,42 @@ func TestCredentialSourceBranches(t *testing.T) {
 	}
 	if _, err := (&CredentialSource{}).CredentialPolicy(canceled()); err == nil {
 		t.Fatal("CredentialPolicy ignored the cancelled context")
+	}
+}
+
+// TestFakeCountersConcurrent exercises the mutex-guarded fake counters under
+// concurrent callers so -race catches any unlocked read or write.
+func TestFakeCountersConcurrent(t *testing.T) {
+	const workers = 16
+	ctx := context.Background()
+	src := &Source{Data: []byte("x"), DumpOnce: errors.New("first")}
+	cs := &CredentialSource{Verdict: source.CredentialWarn}
+	proc := &Processor{CheckOnce: errors.New("first")}
+	disc := &Discovery{ErrOnce: errors.New("first")}
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			_ = src.Dump(ctx, &bytes.Buffer{})
+			_, _ = cs.CredentialPolicy(ctx)
+			_ = proc.Check(ctx)
+			_, _ = disc.Discover(ctx)
+		}()
+	}
+	wg.Wait()
+
+	if got := src.DumpCount(); got != workers {
+		t.Fatalf("Source.Dumps = %d, want %d", got, workers)
+	}
+	if cs.PolicyCalls != workers {
+		t.Fatalf("CredentialSource.PolicyCalls = %d, want %d", cs.PolicyCalls, workers)
+	}
+	if proc.Checks != workers {
+		t.Fatalf("Processor.Checks = %d, want %d", proc.Checks, workers)
+	}
+	if disc.Discovers != workers {
+		t.Fatalf("Discovery.Discovers = %d, want %d", disc.Discovers, workers)
 	}
 }

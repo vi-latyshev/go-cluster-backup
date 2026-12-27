@@ -22,6 +22,6 @@ dist
 coverage*.out
 
 # Neither the binary nor its embedded documents come from a test: the only
-# //go:embed is internal/defaults/defaults.yaml.
+# //go:embed is internal/plugins/configuration/defaults/defaults.yaml.
 **/*_test.go
 **/testdata

@@ -67,8 +67,8 @@ func (c *Config) Validate() error {
 // both answers come from their own source — the storages' manifests and the
 // cluster's Job status.
 type Reporter struct {
-	cfg    Config
-	client *kubeapi.Client
+	cfg  Config
+	lazy *kubeapi.Lazy
 }
 
 // New validates the config and builds the reporter. It performs no I/O: the API
@@ -81,5 +81,17 @@ func New(ctx context.Context, cfg Config) (*Reporter, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	return &Reporter{cfg: cfg}, nil
+	return &Reporter{
+		cfg: cfg,
+		lazy: kubeapi.NewLazy(kubeapi.Options{
+			HostEnv:   cfg.APIHostEnv,
+			PortEnv:   cfg.APIPortEnv,
+			TokenFile: cfg.TokenFile,
+			CAFile:    cfg.CAFile,
+			Timeout:   cfg.RequestTimeout.Std(),
+		}),
+	}, nil
 }
+
+// Close releases idle connections held by the API client, if one was built.
+func (r *Reporter) Close() error { return r.lazy.Close() }

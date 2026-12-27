@@ -168,12 +168,14 @@ func TestNodeByProvesTheAnsweredIdentityAndCachesIt(t *testing.T) {
 	const hostEnv, portEnv = "GCB_TEST_INTERNAL_HOST", "GCB_TEST_INTERNAL_PORT"
 	t.Setenv(hostEnv, u.Hostname())
 	t.Setenv(portEnv, u.Port())
-	st := &state{ctx: context.Background(), opts: kubeapi.Options{
+	st := &state{lazy: kubeapi.NewLazy(kubeapi.Options{
 		HostEnv: hostEnv, PortEnv: portEnv, TokenFile: tokenPath, CAFile: caPath, Timeout: 10 * time.Second,
-	}}
-	if err := st.clientFor(); err != nil {
+	})}
+	client, err := st.clientFor()
+	if err != nil {
 		t.Fatal(err)
 	}
+	st.run = &collectRun{ctx: context.Background(), client: client}
 	for range 2 {
 		if _, err := st.nodeBy(context.Background(), "node-a"); err == nil ||
 			!strings.Contains(err.Error(), `the API answered node "node-z" for the request of node "node-a"`) {
@@ -351,12 +353,14 @@ func TestSecretValueThatIsNotBase64(t *testing.T) {
 	t.Setenv(hostEnv, u.Hostname())
 	t.Setenv(portEnv, u.Port())
 
-	st := &state{ctx: context.Background(), opts: kubeapi.Options{
+	st := &state{lazy: kubeapi.NewLazy(kubeapi.Options{
 		HostEnv: hostEnv, PortEnv: portEnv, TokenFile: tokenPath, CAFile: caPath, Timeout: 10 * time.Second,
-	}}
-	if err := st.clientFor(); err != nil {
+	})}
+	client, err := st.clientFor()
+	if err != nil {
 		t.Fatal(err)
 	}
+	st.run = &collectRun{ctx: context.Background(), client: client}
 	o := object{resource: "pod", namespace: "ns", name: "db-0"}
 	e := kubeapi.EnvVar{Name: "PW", ValueFrom: map[string]jsontext.Value{
 		"secretKeyRef": jsontext.Value(`{"name":"cred","key":"PW"}`),

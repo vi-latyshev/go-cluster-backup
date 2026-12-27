@@ -70,7 +70,7 @@ func TestGeneralConformance(t *testing.T) {
 // `plugins describe` never depend on the deployment enabling keep_last.
 func TestApplyContributesCompiledDescriptor(t *testing.T) {
 	lr, _ := testPlugin(t)
-	ds := loader.All(lr, instances.Descriptors)
+	ds := loader.All(lr, loader.Selection{}, instances.Descriptors)
 	if len(ds) != 1 {
 		t.Fatalf("descriptors %+v", ds)
 	}

@@ -63,17 +63,17 @@ func TestAllSchemaSeesDisabledContributions(t *testing.T) {
 		}
 		return loader.Register(r, behaviorKind, "b-behavior")
 	})
-	loader.ApplySelection(r, []string{"beta"})
-	if got := loader.All(r, schemaKind); !slices.Equal(got, []seam{"a-schema", "b-schema"}) {
+	sel, _ := loader.ResolveSelection(r, []string{"beta"})
+	if got := loader.All(r, sel, schemaKind); !slices.Equal(got, []seam{"a-schema", "b-schema"}) {
 		t.Fatalf("All(schema) = %v, want every compiled contribution", got)
 	}
-	if got := loader.All(r, behaviorKind); !slices.Equal(got, []seam{"a-behavior"}) {
+	if got := loader.All(r, sel, behaviorKind); !slices.Equal(got, []seam{"a-behavior"}) {
 		t.Fatalf("All(behavior) = %v, want active contributions only", got)
 	}
-	if got := loader.All(r, loader.NewKind[seam]("missing", loader.KindOptions[seam]{})); got != nil {
+	if got := loader.All(r, sel, loader.NewKind[seam]("missing", loader.KindOptions[seam]{})); got != nil {
 		t.Fatalf("All(missing) = %v, want nil", got)
 	}
-	if got := loader.All(r, loader.NewKind[int]("behavior", loader.KindOptions[int]{})); got != nil {
+	if got := loader.All(r, sel, loader.NewKind[int]("behavior", loader.KindOptions[int]{})); got != nil {
 		t.Fatalf("All with a mismatched token = %v, want nil", got)
 	}
 }
@@ -99,7 +99,7 @@ func TestHealthChecksKindUniquenessAndValidation(t *testing.T) {
 		return loader.Register(r, invalid, "bad")
 	})
 	addHostRole(t, r)
-	problems := loader.Health(r)
+	problems := loader.Health(r, loader.AllActive(r))
 	assertContains(t, problems, `kind "unique" has 2 contributions, want at most one`)
 	assertContains(t, problems, `kind "invalid": not acceptable`)
 }
@@ -141,17 +141,17 @@ func TestUseAnswersOnlyOneActiveBinding(t *testing.T) {
 	addPlugin(t, r, loader.Spec{ID: "alpha"}, func(r *loader.Registry) error {
 		return loader.Provide(r, capability, "alpha-value")
 	})
-	if value, ok := loader.Use(r, capability); !ok || value != "alpha-value" {
+	if value, ok := loader.Use(r, loader.AllActive(r), capability); !ok || value != "alpha-value" {
 		t.Fatalf("Use = %q, %v, want the single binding", value, ok)
 	}
-	if value, ok := loader.Use(r, loader.NewService[string]("missing")); ok || value != "" {
+	if value, ok := loader.Use(r, loader.AllActive(r), loader.NewService[string]("missing")); ok || value != "" {
 		t.Fatalf("Use(missing) = %q, %v, want absence", value, ok)
 	}
-	if value, ok := loader.Use(r, loader.NewService[int]("capability")); ok || value != 0 {
+	if value, ok := loader.Use(r, loader.AllActive(r), loader.NewService[int]("capability")); ok || value != 0 {
 		t.Fatalf("Use with a mismatched token = %d, %v, want absence", value, ok)
 	}
-	loader.ApplySelection(r, []string{"alpha"})
-	if value, ok := loader.Use(r, capability); ok || value != "" {
+	sel, _ := loader.ResolveSelection(r, []string{"alpha"})
+	if value, ok := loader.Use(r, sel, capability); ok || value != "" {
 		t.Fatalf("Use after disabling the owner = %q, %v, want absence", value, ok)
 	}
 }
@@ -163,11 +163,11 @@ func TestUseRefusesAnAmbiguousBinding(t *testing.T) {
 			return loader.Provide(r, capability, id)
 		})
 	}
-	if value, ok := loader.Use(r, capability); ok || value != "" {
+	if value, ok := loader.Use(r, loader.AllActive(r), capability); ok || value != "" {
 		t.Fatalf("Use with two providers = %q, %v, want refusal", value, ok)
 	}
 	addHostRole(t, r)
-	assertContains(t, loader.Health(r), `service "capability" has 2 active providers, want one`)
+	assertContains(t, loader.Health(r, loader.AllActive(r)), `service "capability" has 2 active providers, want one`)
 }
 
 func TestUseAfterDisablingOneOfTwoProviders(t *testing.T) {
@@ -177,8 +177,8 @@ func TestUseAfterDisablingOneOfTwoProviders(t *testing.T) {
 			return loader.Provide(r, capability, id)
 		})
 	}
-	loader.ApplySelection(r, []string{"beta"})
-	if value, ok := loader.Use(r, capability); !ok || value != "alpha" {
+	sel, _ := loader.ResolveSelection(r, []string{"beta"})
+	if value, ok := loader.Use(r, sel, capability); !ok || value != "alpha" {
 		t.Fatalf("Use = %q, %v, want alpha", value, ok)
 	}
 }

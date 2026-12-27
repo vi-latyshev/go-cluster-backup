@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vi-latyshev/go-cluster-backup/internal/loader"
 	pluginerrors "github.com/vi-latyshev/go-cluster-backup/internal/plugins/errors"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/instances"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/model"
@@ -391,6 +392,49 @@ func TestBuildKeepsTheInstanceBehindTheBoundary(t *testing.T) {
 		instances.Deps{Instance: "alpha", Log: instanceLog})
 	if err != nil {
 		t.Fatalf("Build: %v", err)
+	}
+	if d.Name() != "alpha" {
+		t.Fatalf("destination name = %q, want alpha", d.Name())
+	}
+	if d.Log() != instanceLog {
+		t.Fatal("the destination does not carry its instance's scoped logger")
+	}
+	if d.Port().Log() != instanceLog {
+		t.Fatal("the port does not carry its instance's scoped logger")
+	}
+	if _, err := d.Port().Open(NewAuthority(time.Now().Add(time.Hour))); err != nil {
+		t.Fatalf("the built destination issued no handle: %v", err)
+	}
+}
+
+// TestBuildActive: BuildActive returns a Destination carrying its instance
+// name and logger when the plugin is active, and refuses a disabled or zero
+// selection without constructing it.
+func TestBuildActive(t *testing.T) {
+	ctx := context.Background()
+	type emptyConfig struct{}
+	r := instances.NewRegistry()
+	if err := storage.Register(r, storage.FactorySpec[emptyConfig]{
+		Type: "fake",
+		New: func(context.Context, emptyConfig, instances.Deps, storage.BuildInput) (storage.Storage, error) {
+			return storagetest.NewFake(), nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	instanceLog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	deps := instances.Deps{Instance: "alpha", Log: instanceLog}
+	if _, err := BuildActive(ctx, loader.Selection{}, r, "fake", jsontext.Value(`{}`), storage.BuildInput{CallParallelism: 1}, deps); err == nil || !strings.Contains(err.Error(), "plugin is disabled") {
+		t.Fatalf("BuildActive with zero selection = %v, want plugin is disabled", err)
+	}
+
+	lr := loader.New()
+	if err := loader.Add(lr, loader.Spec{ID: "storage/fake"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	d, err := BuildActive(ctx, loader.AllActive(lr), r, "fake", jsontext.Value(`{}`), storage.BuildInput{CallParallelism: 1}, deps)
+	if err != nil {
+		t.Fatalf("BuildActive: %v", err)
 	}
 	if d.Name() != "alpha" {
 		t.Fatalf("destination name = %q, want alpha", d.Name())

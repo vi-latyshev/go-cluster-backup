@@ -694,3 +694,20 @@ func TestMessageTemplatesUseThePluginsOwnFunctions(t *testing.T) {
 		}
 	}
 }
+
+// TestNotifyWithMissingCAFileIsPermanent covers Notify's lazy httpClient error
+// path when a configured ca_file cannot be read before Check was run.
+func TestNotifyWithMissingCAFileIsPermanent(t *testing.T) {
+	cfg := baseConfig("https://127.0.0.1:1/never")
+	cfg["ca_file"] = "/nonexistent/webhook-ca.pem"
+	err := build(t, cfg).Notify(context.Background(), notifiertest.Event())
+	if err == nil {
+		t.Fatal("Notify succeeded with a missing ca_file")
+	}
+	if class, _ := pluginerrors.ClassOf(err); class != pluginerrors.ClassPermanent {
+		t.Errorf("missing ca_file classified %q, want permanent", class)
+	}
+	if !strings.Contains(err.Error(), "events/run_finished") || !strings.Contains(err.Error(), "read ca_file") {
+		t.Errorf("error = %v, want event and ca_file failure", err)
+	}
+}

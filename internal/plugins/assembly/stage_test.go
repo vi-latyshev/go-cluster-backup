@@ -104,7 +104,7 @@ func TestStageRefusesUnsealedSecret(t *testing.T) {
 	if err == nil {
 		t.Fatal("a secret stage artifact without a sealing pipeline was accepted")
 	}
-	if !strings.Contains(err.Error(), "/stage.sources/snapshot: a secret artifact's pipeline [zstd3] has no sealing processor") {
+	if !strings.Contains(err.Error(), "/stage/sources/snapshot: a secret artifact's pipeline [zstd3] has no sealing processor") {
 		t.Fatalf("the refusal does not name the stage instance and its pipeline: %v", err)
 	}
 	if src.DumpCount() != 0 {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/vi-latyshev/go-cluster-backup/internal/loader"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/all/components"
+	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/configuration"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/configuration/defaults"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/discovery"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/instances"
@@ -60,7 +61,7 @@ func TestValidateReportsEveryErrorOfOnePhase(t *testing.T) {
   unclassified_error: transient
   notifier_failure_is_fatal: false
   progress_interval: 15s
-  retry: {attempts: 4, initial_delay: 5s, max_delay: 40s, jitter: 0.2}
+  retry: {attempts: 4, initial_delay: 5s, max_delay: 40s, max_retry_after: 2m, jitter: 0.2}
   oops_member: true
 layout:
   run_prefix: "runs/{{ .Run.ID }}"
@@ -756,5 +757,134 @@ func TestValidatePreflightShowsDiscoveredCredentialFacts(t *testing.T) {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("the preflight output does not carry %q:\n%s", want, stdout)
 		}
+	}
+}
+
+// TestValidateGraceFlagOnValidAndInvalidConfigs covers the nil and non-nil
+// graceSeconds branches on valid and invalid configs, plus the unreadable-file
+// health path and direct nil guard on graceProblems.
+func TestValidateGraceFlagOnValidAndInvalidConfigs(t *testing.T) {
+	if errs := graceProblems(&configuration.Config{}, nil); errs != nil {
+		t.Fatalf("graceProblems with nil seconds = %v, want nil", errs)
+	}
+
+	w := newWorld()
+	dir := t.TempDir()
+	root := filepath.Join(dir, "exchange")
+	opts := Options{
+		Program:   "backup",
+		Factories: w.factories(),
+		Loader:    harnessLoader(t),
+		Defaults:  [][]byte{defaults.Defaults, []byte(defaultsYAML)},
+	}
+
+	validCfg := mustWrite(t, dir, "valid.yaml", configYAML(dir, "storages:\n"+exchangeYAML(root)+faultyYAML))
+	invalidCfg := mustWrite(t, dir, "invalid.yaml", configYAML(dir, "plugins:\n  disabled: [source/ghost]\nstorages:\n"+exchangeYAML(root)+faultyYAML))
+
+	// Valid config with insufficient grace fails with the bound error.
+	var stdout, stderr strings.Builder
+	if code := Main(context.Background(), opts, []string{"validate", "--config", validCfg, "--termination-grace-seconds", "60"}, &stdout, &stderr); code != exitFailure {
+		t.Fatalf("valid+short grace: exit %d, want %d\nstderr: %s", code, exitFailure, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "--termination-grace-seconds 60 is below the cleanup bound") {
+		t.Errorf("valid+short grace stderr missing bound error:\n%s", stderr.String())
+	}
+
+	// Invalid config without grace flag (graceSeconds == nil) reports only config errors.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Main(context.Background(), opts, []string{"validate", "--config", invalidCfg}, &stdout, &stderr); code != exitFailure {
+		t.Fatalf("invalid+no grace: exit %d, want %d\nstderr: %s", code, exitFailure, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), `unknown plugin "source/ghost"`) {
+		t.Errorf("invalid+no grace stderr missing plugin error:\n%s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "--termination-grace-seconds") {
+		t.Errorf("invalid+no grace unexpectedly ran grace check:\n%s", stderr.String())
+	}
+
+	// Invalid config with sufficient grace still reports the config error without a grace error.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Main(context.Background(), opts, []string{"validate", "--config", invalidCfg, "--termination-grace-seconds", "300"}, &stdout, &stderr); code != exitFailure {
+		t.Fatalf("invalid+sufficient grace: exit %d, want %d\nstderr: %s", code, exitFailure, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), `unknown plugin "source/ghost"`) {
+		t.Errorf("invalid+sufficient grace stderr missing plugin error:\n%s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "--termination-grace-seconds") {
+		t.Errorf("invalid+sufficient grace unexpectedly reported grace error:\n%s", stderr.String())
+	}
+
+	// Unreadable config with a broken compiled loader aggregates both errors.
+	broken := loader.New()
+	if err := loader.Add(broken, loader.Spec{ID: "probe/broken", Requires: []string{"probe/ghost"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	brokenOpts := opts
+	brokenOpts.Loader = broken
+	missing := filepath.Join(dir, "absent.yaml")
+	stdout.Reset()
+	stderr.Reset()
+	if code := Main(context.Background(), brokenOpts, []string{"validate", "--config", missing}, &stdout, &stderr); code != exitFailure {
+		t.Fatalf("missing+broken loader: exit %d, want %d\nstderr: %s", code, exitFailure, stderr.String())
+	}
+	for _, want := range []string{`unregistered plugin "probe/ghost"`, "absent.yaml"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("missing+broken loader stderr missing %q:\n%s", want, stderr.String())
+		}
+	}
+}
+
+// TestValidatePreflightLogsDebugToStderr: --preflight threads the command logger
+// into assembly so plugin/retry logs appear on stderr instead of being discarded.
+func TestValidatePreflightLogsDebugToStderr(t *testing.T) {
+	w := newWorld()
+	dir := t.TempDir()
+	root := filepath.Join(dir, "exchange")
+	rawCfg := strings.ReplaceAll(
+		configYAML(dir, plainBody(root)),
+		"retry: {attempts: 1, initial_delay: 1ms, max_delay: 1ms, jitter: 0}",
+		"retry: {attempts: 2, initial_delay: 1ms, max_delay: 5ms, jitter: 0}",
+	)
+	cfg := mustWrite(t, dir, "config.yaml", rawCfg)
+	w.checks["thing"] = errors.New("test: transient failure")
+
+	code, stdout, stderr := w.main(context.Background(), "validate", "--config", cfg, "--preflight", "--log-level", "debug")
+	if code != exitFailure {
+		t.Fatalf("exit %d, want %d\nstdout: %s\nstderr: %s", code, exitFailure, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "retry") {
+		t.Errorf("expected retry logs on stderr with --log-level debug, got:\n%s", stderr)
+	}
+}
+
+// TestValidatePreservesSelectionProblems: Selection.Problems from loader.Main
+// survive validateConfigurationRaw even when the config itself builds an assembly.
+func TestValidatePreservesSelectionProblems(t *testing.T) {
+	w := newWorld()
+	dir := t.TempDir()
+	root := filepath.Join(dir, "exchange")
+	cfg := mustWrite(t, dir, "config.yaml", configYAML(dir, plainBody(root)))
+	lr := harnessLoader(t)
+	sel, problems := loader.ResolveSelection(lr, []string{"source/ghost"})
+	if len(problems) == 0 {
+		t.Fatal("expected ResolveSelection to report unknown plugin")
+	}
+	var stdout, stderr strings.Builder
+	code := Main(context.Background(),
+		Options{
+			Program:   "backup",
+			Factories: w.factories(),
+			Loader:    lr,
+			Selection: sel,
+			Defaults:  [][]byte{defaults.Defaults, []byte(defaultsYAML)},
+		},
+		[]string{"validate", "--config", cfg}, &stdout, &stderr)
+	if code != exitFailure {
+		t.Fatalf("exit %d, want %d\nstdout: %s\nstderr: %s", code, exitFailure, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), `unknown plugin "source/ghost"`) {
+		t.Errorf("stderr did not preserve Selection.Problems:\n%s", stderr.String())
 	}
 }

@@ -134,14 +134,15 @@ func TestActiveFollowsSelection(t *testing.T) {
 		addSelectable(t, r, loader.Spec{ID: id})
 	}
 	addPlugin(t, r, loader.Spec{ID: "library"}, nil)
-	if !loader.Active(r, "alpha") || !loader.Active(r, "beta") || !loader.Active(r, "library") {
-		t.Fatal("every compiled plugin must be active before a selection")
+	all := loader.AllActive(r)
+	if !all.Active("alpha") || !all.Active("beta") || !all.Active("library") {
+		t.Fatal("every compiled plugin must be active in AllActive")
 	}
-	if loader.Active(r, "ghost") {
+	if all.Active("ghost") {
 		t.Fatal("an uncompiled id is active")
 	}
-	loader.ApplySelection(r, []string{"beta"})
-	if !loader.Active(r, "alpha") || loader.Active(r, "beta") || !loader.Active(r, "library") {
+	sel, _ := loader.ResolveSelection(r, []string{"beta"})
+	if !sel.Active("alpha") || sel.Active("beta") || !sel.Active("library") {
 		t.Fatal("the active set ignores the selection or drops a library")
 	}
 }
@@ -155,11 +156,11 @@ func TestActiveIDsListTheEffectiveSetInRegistrationOrder(t *testing.T) {
 		}
 		addSelectable(t, r, spec)
 	}
-	if got := loader.ActiveIDs(r); !slices.Equal(got, []string{"alpha", "beta", "gamma", "library"}) {
+	if got := loader.AllActive(r).ActiveIDs(); !slices.Equal(got, []string{"alpha", "beta", "gamma", "library"}) {
 		t.Fatalf("ActiveIDs before selection = %v", got)
 	}
-	loader.ApplySelection(r, []string{"alpha", "gamma"})
-	if got := loader.ActiveIDs(r); !slices.Equal(got, []string{"beta", "library"}) {
+	sel, _ := loader.ResolveSelection(r, []string{"alpha", "gamma"})
+	if got := sel.ActiveIDs(); !slices.Equal(got, []string{"beta", "library"}) {
 		t.Fatalf("ActiveIDs = %v, want [beta library]", got)
 	}
 }
@@ -178,10 +179,11 @@ func TestFloorIDsPromoteDependencies(t *testing.T) {
 	if got := loader.FloorIDs(r); !slices.Equal(got, []string{"core", "required", "imported", "leaf"}) {
 		t.Fatalf("FloorIDs = %v, want the closure in registration order", got)
 	}
-	if problems := loader.ApplySelection(r, nil); len(problems) != 0 {
-		t.Fatalf("ApplySelection = %q, want no problem without a disable", problems)
+	sel, problems := loader.ResolveSelection(r, nil)
+	if len(problems) != 0 {
+		t.Fatalf("ResolveSelection = %q, want no problem without a disable", problems)
 	}
-	if !loader.Active(r, "tail") {
+	if !sel.Active("tail") {
 		t.Fatal("a plugin depending on a promoted dependency is ordinary, not floor")
 	}
 }
@@ -192,5 +194,5 @@ func TestFloorIDsSkipAnUnregisteredDependency(t *testing.T) {
 	if got := loader.FloorIDs(r); !slices.Equal(got, []string{"core"}) {
 		t.Fatalf("FloorIDs = %v, want only compiled plugins", got)
 	}
-	assertContains(t, loader.Health(r), `plugin "core" depends on unregistered plugin "ghost"`)
+	assertContains(t, loader.Health(r, loader.AllActive(r)), `plugin "core" depends on unregistered plugin "ghost"`)
 }

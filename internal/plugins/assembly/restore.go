@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/lifecycle"
 	"io"
 	"strings"
+	"time"
 
 	"encoding/json/jsontext"
 
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/instances"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/inventory"
+	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/lifecycle"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/planning"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/source"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/workflow/restore"
@@ -22,7 +23,7 @@ import (
 // options and call it. They disappear once the Floor workflow builds the
 // restore workflow directly.
 
-func (e *Assembly) restoreWorkflow() *restore.Workflow {
+func (e *Assembly) buildRestoreWorkflow() *restore.Workflow {
 	storages := make([]restore.Storage, 0, len(e.storages))
 	for _, sb := range e.storages {
 		storages = append(storages, restore.Storage{
@@ -32,24 +33,20 @@ func (e *Assembly) restoreWorkflow() *restore.Workflow {
 			Log:             e.deps("storage", sb.cfg.Type, sb.name).Log,
 		})
 	}
-	types := make(map[string]string, len(e.processors))
-	for name := range e.processors {
-		types[name] = e.cfg.Processors[name].Type
-	}
 	o := restore.Options{
 		Layout:         e.layout,
 		Policy:         e.restoreRetry,
 		Storages:       storages,
 		Processors:     e.processors,
-		ProcessorTypes: types,
+		ProcessorTypes: e.processorTypes(),
 		Targets:        e,
 		Log:            e.log,
 	}
 	if e.cfg.Restore != nil {
 		o.Configured = true
-		o.SpoolDir = e.restoreSpoolDir
-		o.Reserve = e.restoreReserve
-		o.Order = e.restoreOrder
+		o.SpoolDir = e.cfg.Restore.SpoolDir
+		o.Reserve = e.cfg.Restore.SpoolReserveBytes.Int64()
+		o.Order = e.cfg.Restore.StorageOrder
 		o.ApplyOptions = e.cfg.Restore.Apply
 	}
 	return restore.New(o)
@@ -57,33 +54,33 @@ func (e *Assembly) restoreWorkflow() *restore.Workflow {
 
 // ResolveFetch describes what a fetch would download.
 func (e *Assembly) ResolveFetch(ctx context.Context, req restore.FetchRequest) (restore.FetchPlan, error) {
-	return e.restoreWorkflow().ResolveFetch(ctx, req)
+	return e.restore.ResolveFetch(ctx, req)
 }
 
 // Fetch downloads one artifact (or one raw object) into dst.
 func (e *Assembly) Fetch(ctx context.Context, req restore.FetchRequest, dst io.Writer) (restore.FetchReport, error) {
-	return e.restoreWorkflow().Fetch(ctx, req, dst)
+	return e.restore.Fetch(ctx, req, dst)
 }
 
 // Apply writes one fetched and verified artifact to a target.
 func (e *Assembly) Apply(ctx context.Context, req restore.ApplyRunRequest) (source.ApplyReport, error) {
-	return e.restoreWorkflow().Apply(ctx, req)
+	return e.restore.Apply(ctx, req)
 }
 
 // Verify walks the requested depth for one artifact or every artifact of a run.
 func (e *Assembly) Verify(ctx context.Context, req restore.VerifyRequest) ([]restore.VerifyResult, error) {
-	return e.restoreWorkflow().Verify(ctx, req)
+	return e.restore.Verify(ctx, req)
 }
 
 // StoredRuns lists the runs every storage holds, including runs without a
 // manifest.
 func (e *Assembly) StoredRuns(ctx context.Context, names []string) ([]inventory.StoredRunView, error) {
-	return e.restoreWorkflow().StoredRuns(ctx, names)
+	return e.restore.StoredRuns(ctx, names)
 }
 
 // StorageOrder names the storages a fetch walks, in walk order.
 func (e *Assembly) StorageOrder(names []string) ([]string, error) {
-	return e.restoreWorkflow().StorageOrder(names)
+	return e.restore.StorageOrder(names)
 }
 
 // ResolveTarget builds the source an apply or a probed verification writes
@@ -95,19 +92,25 @@ func (e *Assembly) ResolveTarget(ctx context.Context, target, artifact string) (
 	scope := lifecycle.New()
 	t, typ, err := e.resolveTarget(ctx, target, artifact, scope)
 	if err != nil {
-		_ = scope.Close(ctx)
+		cctx, cancel := e.CloseContext(ctx)
+		defer cancel()
+		_ = scope.Close(cctx)
 		return restore.Target{}, nil, err
 	}
-	return restore.Target{Type: typ, Source: t}, closeScope{scope: scope, ctx: ctx}, nil
+	return restore.Target{Type: typ, Source: t}, closeScope{scope: scope, budget: e.closeBudget()}, nil
 }
 
 // closeScope adapts the assembly's build scope to io.Closer for the workflow.
 type closeScope struct {
-	scope *lifecycle.Scope
-	ctx   context.Context
+	scope  *lifecycle.Scope
+	budget time.Duration
 }
 
-func (c closeScope) Close() error { return c.scope.Close(c.ctx) }
+func (c closeScope) Close() error {
+	cctx, cancel := context.WithTimeout(context.Background(), c.budget)
+	defer cancel()
+	return c.scope.Close(cctx)
+}
 
 // under reports whether the envelope is the artifact itself or one of its
 // parents: a unit artifact is named "<envelope>/<unit>".
@@ -145,7 +148,7 @@ func (e *Assembly) resolveTarget(ctx context.Context, target, artifact string, s
 				if f.Problem != "" {
 					return nil, "", fmt.Errorf("apply: the discovered target for %q is unavailable: %s", artifact, f.Problem)
 				}
-				inst, err := instances.BuildActive(ctx, e.loader, e.reg, source.Kind, f.Type, f.Config, e.deps("source", f.Type, f.Name))
+				inst, err := instances.BuildActive(ctx, e.selection, e.reg, source.Kind, f.Type, f.Config, e.deps("source", f.Type, f.Name))
 				if err != nil {
 					return nil, "", err
 				}
@@ -154,7 +157,7 @@ func (e *Assembly) resolveTarget(ctx context.Context, target, artifact string, s
 					Instance: f.Name, Type: f.Type, Source: inst, Artifact: f.Artifact,
 				}, planning.Expansion{
 					Build: func(ctx context.Context, typ, instance string, raw jsontext.Value) (source.Source, error) {
-						return instances.BuildActive(ctx, e.loader, e.reg, source.Kind, typ, raw, e.deps("source", typ, instance))
+						return instances.BuildActive(ctx, e.selection, e.reg, source.Kind, typ, raw, e.deps("source", typ, instance))
 					},
 					Check: e.checkSource,
 					Own:   func(c io.Closer) { scope.Own(c) },

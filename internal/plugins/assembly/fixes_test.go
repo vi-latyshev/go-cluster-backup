@@ -248,13 +248,13 @@ func TestR2_M13_PureChecksCoverEverySection(t *testing.T) {
 		"/processors/p: unknown processor type",
 		"/sources/s: unknown source type",
 		`/sources/s/pipeline/0: unknown processor instance "ghost"`,
-		"/stage.sources/ss: unknown source type",
-		`/stage.sources/ss/pipeline/0: unknown processor instance "ghost2"`,
+		"/stage/sources/ss: unknown source type",
+		`/stage/sources/ss/pipeline/0: unknown processor instance "ghost2"`,
 		"/discoveries/d: unknown discovery type",
 		"/notifiers/n: unknown notifier type",
 		"/storages/alpha: unknown storage type",
 		"/storages/alpha/retention/scheduled: unknown retention type",
-		"/catalogs/catalog: unknown catalog type",
+		"/catalog: unknown catalog type",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the pure answer does not carry %q:\n%s", want, err)

@@ -8,6 +8,7 @@
         "catalog",
         "configuration",
         "discovery",
+        "errors",
         "execution",
         "instances",
         "inventory",
@@ -27,7 +28,7 @@
         "storage-guard",
         "workflow-backup",
         "workflow-restore",
-        "workflow/stage"
+        "workflow-stage"
       ]
     },
     {
@@ -55,7 +56,7 @@
     },
     {
       "id": "cli",
-      "factory": true,
+      "factory": false,
       "floor": true,
       "imports": [
         "assembly",
@@ -183,7 +184,7 @@
     },
     {
       "id": "lifecycle",
-      "factory": true,
+      "factory": false,
       "floor": true,
       "imports": [
         "instances",
@@ -316,7 +317,7 @@
     },
     {
       "id": "reporting",
-      "factory": true,
+      "factory": false,
       "floor": true,
       "imports": [
         "configuration",
@@ -513,7 +514,6 @@
       "factory": false,
       "floor": true,
       "imports": [
-        "configuration",
         "instances",
         "model"
       ]
@@ -642,7 +642,7 @@
       ]
     },
     {
-      "id": "workflow/stage",
+      "id": "workflow-stage",
       "factory": false,
       "floor": true,
       "imports": [

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -239,4 +241,172 @@ func TestCleanupContextOutlivesTheCancelledParent(t *testing.T) {
 	if err := ctx.Err(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancel did not end the cleanup context: %v", err)
 	}
+}
+
+type atomicCloser struct {
+	calls atomic.Int32
+}
+
+func (c *atomicCloser) Close() error {
+	c.calls.Add(1)
+	return nil
+}
+
+type blockingCloser struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c blockingCloser) Close() error {
+	close(c.entered)
+	<-c.release
+	return nil
+}
+
+// TestScopeIgnoresLateOwnAfterCloseOrIncompleteJoin proves a late Own on a
+// closed or join-failed scope neither records nor closes the late closer.
+func TestScopeIgnoresLateOwnAfterCloseOrIncompleteJoin(t *testing.T) {
+	t.Run("closed", func(t *testing.T) {
+		s := New()
+		if err := s.Close(context.Background()); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		late := &atomicCloser{}
+		s.Own(late)
+		if len(s.closers) != 0 {
+			t.Fatalf("late Own recorded %d closer(s) after Close", len(s.closers))
+		}
+		if late.calls.Load() != 0 {
+			t.Fatalf("late Own closed the closer %d time(s)", late.calls.Load())
+		}
+		if err := s.Close(context.Background()); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+		if late.calls.Load() != 0 {
+			t.Fatalf("second Close closed the late closer %d time(s)", late.calls.Load())
+		}
+	})
+
+	t.Run("incomplete_join", func(t *testing.T) {
+		var steps []string
+		joinErr := errors.New("request goroutine still running")
+		s := New()
+		if err := s.Cancel(context.Background(), runShutdown(&steps, joinErr, nil, nil)); !errors.Is(err, joinErr) {
+			t.Fatalf("Cancel = %v, want join failure", err)
+		}
+		late := &atomicCloser{}
+		s.Own(late)
+		if len(s.closers) != 0 {
+			t.Fatalf("late Own recorded %d closer(s) after incomplete join", len(s.closers))
+		}
+		if late.calls.Load() != 0 {
+			t.Fatalf("late Own closed the closer %d time(s)", late.calls.Load())
+		}
+		if err := s.Close(context.Background()); !errors.Is(err, ErrIncompleteJoin) {
+			t.Fatalf("Close after incomplete join = %v, want ErrIncompleteJoin", err)
+		}
+		if late.calls.Load() != 0 {
+			t.Fatalf("Close after incomplete join closed the late closer %d time(s)", late.calls.Load())
+		}
+	})
+}
+
+// TestScopeConcurrentAccessUnderRace exercises concurrent Own, Closed,
+// JoinFailed, and double Close under -race, and proves a slow closer in Close
+// does not block concurrent Closed, JoinFailed, Own, or a second Close.
+func TestScopeConcurrentAccessUnderRace(t *testing.T) {
+	t.Run("slow_close_does_not_block", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		s := New()
+		s.Own(blockingCloser{entered: entered, release: release})
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- s.Close(context.Background()) }()
+		<-entered
+
+		late := &atomicCloser{}
+		nonBlockingDone := make(chan struct{})
+		go func() {
+			defer close(nonBlockingDone)
+			if !s.Closed() {
+				t.Error("Closed() = false while Close is running")
+			}
+			if s.JoinFailed() {
+				t.Error("JoinFailed() = true while Close is running")
+			}
+			s.Own(late)
+			if err := s.Close(context.Background()); err != nil {
+				t.Errorf("second Close while first is running = %v", err)
+			}
+		}()
+
+		select {
+		case <-nonBlockingDone:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatal("concurrent Closed/JoinFailed/Own/Close blocked on slow closer")
+		}
+
+		close(release)
+		if err := <-closeDone; err != nil {
+			t.Fatalf("first Close: %v", err)
+		}
+		if late.calls.Load() != 0 {
+			t.Fatalf("late closer was closed %d time(s)", late.calls.Load())
+		}
+		if len(s.closers) != 0 {
+			t.Fatalf("late closer was recorded: %d", len(s.closers))
+		}
+	})
+
+	t.Run("concurrent_operations", func(t *testing.T) {
+		const numClosers = 32
+		s := New()
+		closers := make([]*atomicCloser, numClosers)
+		for i := range closers {
+			closers[i] = &atomicCloser{}
+		}
+
+		var wg sync.WaitGroup
+		for _, c := range closers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s.Own(c)
+			}()
+		}
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 32 {
+					_ = s.Closed()
+					_ = s.JoinFailed()
+				}
+			}()
+		}
+		for range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := s.Close(context.Background()); err != nil {
+					t.Errorf("Close: %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+
+		if !s.Closed() {
+			t.Fatal("Closed() = false after concurrent Close")
+		}
+		if s.JoinFailed() {
+			t.Fatal("JoinFailed() = true without failed Join")
+		}
+		for i, c := range closers {
+			if n := c.calls.Load(); n > 1 {
+				t.Fatalf("closer[%d] closed %d times, want at most 1", i, n)
+			}
+		}
+	})
 }

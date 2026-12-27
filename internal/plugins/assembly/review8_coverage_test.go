@@ -69,7 +69,8 @@ func TestR8_M11_FallbackPipelines(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			errs := pureReferenceErrors(cfg, newWorld(t).Registry, configuration.ActiveFrom(nil), tc.refs)
+			w := newWorld(t)
+			errs := pureReferenceErrors(cfg, w.Registry, loader.AllActive(w.Loader), tc.refs)
 			joined := ""
 			for _, err := range errs {
 				joined += err.Error() + "\n"

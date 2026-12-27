@@ -9,14 +9,16 @@ import (
 	"time"
 )
 
-// Session is one role invocation: the registry, the arguments left after the
-// role name and the process streams. Main normalizes a nil stream.
+// Session is one role invocation: the registry, the resolved selection, the
+// arguments left after the role name and the process streams. Main normalizes
+// a nil stream.
 type Session struct {
-	Registry *Registry
-	Args     []string
-	Stdin    io.Reader
-	Stdout   io.Writer
-	Stderr   io.Writer
+	Registry  *Registry
+	Selection Selection
+	Args      []string
+	Stdin     io.Reader
+	Stdout    io.Writer
+	Stderr    io.Writer
 }
 
 func (s Session) logf(format string, args ...any) {
@@ -203,14 +205,15 @@ func loadOrder(r *Registry) ([]string, error) {
 // still has to run and report the cycle. Only active plugins run hooks: a
 // disabled plugin's lifecycle is not the deployment's, and its start or stop
 // must not touch resources the deployment turned off.
-func (r *Registry) hooksFor(role string) []lifecycleEntry {
+func (r *Registry) hooksFor(role string, sel Selection) []lifecycleEntry {
 	order := r.order
 	if sorted, err := loadOrder(r); err == nil {
 		order = sorted
 	}
+	active := r.activePredicate(sel)
 	var out []lifecycleEntry
 	for _, id := range order {
-		if !r.isActive(id) {
+		if !active(id) {
 			continue
 		}
 		if lifecycle, ok := r.hooks[id][role]; ok {

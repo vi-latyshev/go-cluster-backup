@@ -15,6 +15,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/catalog"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/configuration"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/discovery"
+	pluginerrors "github.com/vi-latyshev/go-cluster-backup/internal/plugins/errors"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/execution"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/instances"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/inventory"
@@ -43,6 +45,7 @@ import (
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/storage"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/storage/guard"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/workflow/backup"
+	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/workflow/restore"
 )
 
 // StageRequest has no fields of its own: the stage directory is config
@@ -109,11 +112,9 @@ type Assembly struct {
 	cfg *configuration.Config
 	reg *instances.Registry
 	log *slog.Logger
-	// loader is the compiled graph and the effective selection: every build is
-	// gated on it, never on a second copy of the selection.
-	loader *loader.Registry
-	// active is the resolver's effective set, read by reference checks.
-	active configuration.Active
+	// selection is the immutable effective plugin selection resolved from the
+	// configuration and compiled loader registry.
+	selection loader.Selection
 
 	// merged is the configuration exactly as this assembly decoded it: the user's
 	// file with the distribution's defaults under it, rule sources included.
@@ -136,6 +137,7 @@ type Assembly struct {
 	// settings, which is what a test-only config looks like.
 	reporter *reporting.Reporter
 	backup   *backup.Workflow
+	restore  *restore.Workflow
 	// layout renders every run id and object key of this configuration, and
 	// reads a run's kind back from its id; the survey reads the same layout.
 	layout layout.Layout
@@ -152,14 +154,8 @@ type Assembly struct {
 	// the artifact cap and the progress interval of this configuration.
 	pipe *pipeline.Producer
 
-	retry execution.Options
-	// restoreRetry / restoreSpoolDir / restoreReserve / restoreOrder come from the
-	// restore section; a run config without one falls back to its run retry for
-	// read-only paths, and every path that needs a spool demands the section.
-	restoreRetry    execution.Options
-	restoreSpoolDir string
-	restoreReserve  int64
-	restoreOrder    []string
+	retry        execution.Options
+	restoreRetry execution.Options
 
 	// scope owns every instance this invocation built, in construction order;
 	// the role closes it after the operation returned.
@@ -223,7 +219,7 @@ func New(ctx context.Context, raw jsontext.Value, defs *configuration.Defaults, 
 			compiledIDs = append(compiledIDs, plugin.ID)
 		}
 		bundleNames := make([]string, 0)
-		for _, bundle := range loader.All(d.Loader, configuration.Bundles) {
+		for _, bundle := range loader.All(d.Loader, loader.Selection{}, configuration.Bundles) {
 			bundleNames = append(bundleNames, bundle.Name)
 		}
 		validBundles, validDisabled, selErrs := configuration.CheckSelection(
@@ -234,15 +230,15 @@ func New(ctx context.Context, raw jsontext.Value, defs *configuration.Defaults, 
 			Disabled: selectionNames(validDisabled),
 		}
 	}
-	active, resolveErrs := configuration.Resolve(cfg, d.Loader)
+	sel, resolveErrs := configuration.Resolve(cfg, d.Loader)
 	selectionErrs := append(configErrs, listErrs...)
 	selectionErrs = append(selectionErrs, resolveErrs...)
-	selectionErrs = append(selectionErrs, cfg.CheckRoles(active, configuration.RolesFrom(d.Loader))...)
+	selectionErrs = append(selectionErrs, cfg.CheckRoles(sel, configuration.RolesFrom(d.Loader))...)
 	if len(selectionErrs) > 0 {
 		// The aggregated answer also carries the reference problems that are
 		// judgeable without construction, and never builds a plugin for
 		// diagnostics.
-		selectionErrs = append(selectionErrs, pureReferenceErrors(cfg, d.Factories, active, refs)...)
+		selectionErrs = append(selectionErrs, pureReferenceErrors(cfg, d.Factories, sel, refs)...)
 		return nil, errors.Join(selectionErrs...)
 	}
 	e := &Assembly{
@@ -250,8 +246,7 @@ func New(ctx context.Context, raw jsontext.Value, defs *configuration.Defaults, 
 		cfg:             cfg,
 		reg:             d.Factories,
 		log:             d.Log,
-		loader:          d.Loader,
-		active:          active,
+		selection:       sel,
 		merged:          merged,
 		defaultPointers: defaultPointers,
 		processors:      map[string]processor.Processor{},
@@ -270,29 +265,10 @@ func New(ctx context.Context, raw jsontext.Value, defs *configuration.Defaults, 
 		ManualIDSuffix: cfg.Layout.ManualIDSuffix,
 	})
 	if cfg.Restore != nil {
-		e.restoreSpoolDir = cfg.Restore.SpoolDir
-		e.restoreReserve = cfg.Restore.SpoolReserveBytes.Int64()
-		e.restoreOrder = cfg.Restore.StorageOrder
-		e.restoreRetry = execution.Options{
-			Attempts:     cfg.Restore.Retry.Attempts,
-			Initial:      cfg.Restore.Retry.InitialDelay.Std(),
-			Max:          cfg.Restore.Retry.MaxDelay.Std(),
-			Jitter:       cfg.Restore.Retry.Jitter,
-			Unclassified: cfg.Restore.UnclassifiedError,
-			Log:          log,
-		}
+		e.restoreRetry = retryOptions(cfg.Restore.Retry, cfg.Restore.UnclassifiedError, log)
 	}
 	if cfg.Run != nil {
-		e.retry = execution.Options{
-			Attempts:     cfg.Run.Retry.Attempts,
-			Initial:      cfg.Run.Retry.InitialDelay.Std(),
-			Max:          cfg.Run.Retry.MaxDelay.Std(),
-			Jitter:       cfg.Run.Retry.Jitter,
-			Unclassified: cfg.Run.UnclassifiedError,
-			Log:          log,
-		}
-	}
-	if cfg.Run != nil {
+		e.retry = retryOptions(cfg.Run.Retry, cfg.Run.UnclassifiedError, log)
 		e.pipe = pipeline.New(pipeline.Options{
 			Policy: e.retry, ReserveBytes: cfg.Run.SpoolReserveBytes.Int64(),
 			MaxArtifactBytes: cfg.Run.MaxArtifactBytes.Int64(),
@@ -305,9 +281,13 @@ func New(ctx context.Context, raw jsontext.Value, defs *configuration.Defaults, 
 	}
 	e.inventory = inventory.New(inventory.Options{Layout: e.layout, Policy: e.retry})
 	var errs []error
+	// Load lifecycle budgets before constructing plugins so partial-init
+	// rollback uses the configured close deadline.
+	errs = append(errs, e.buildLifecycle())
 	for _, name := range sortedKeys(cfg.Processors) {
 		inst := cfg.Processors[name]
-		p, err := build(e, ctx, processor.Kind, "processor", name, inst)
+		p, err := build(e, ctx, processor.Kind, "processor", name,
+			configuration.Pointer(sectionName("processor"), name), inst)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -316,22 +296,13 @@ func New(ctx context.Context, raw jsontext.Value, defs *configuration.Defaults, 
 	}
 	for _, name := range sortedKeys(cfg.Storages) {
 		si := cfg.Storages[name]
-		// A disabled storage backend is refused by ID before its factory runs;
-		// the storage build path is the one that cannot use BuildActive, because
-		// its construction input is not the framework's fixed one.
-		if _, known := e.reg.ConfigType(storage.Kind.Name(), si.Type); known {
-			if id := storage.Kind.ID(si.Type); !loader.Active(e.loader, id) {
-				errs = append(errs, fmt.Errorf("/storages/%s: %s: plugin is disabled", name, id))
-				continue
-			}
-		}
 		// A storage is always built through its own factory: the construction
 		// input carries the instance envelope's call_parallelism, which the
 		// framework's fixed factory signature has no place for.
-		dest, err := guard.Build(ctx, e.reg, si.Type, si.Config,
+		dest, err := guard.BuildActive(ctx, e.selection, e.reg, si.Type, si.Config,
 			storage.BuildInput{CallParallelism: si.CallParallelism}, e.deps("storage", si.Type, name))
 		if err != nil {
-			errs = append(errs, fmt.Errorf("/storages/%s: %w", name, err))
+			errs = append(errs, fmt.Errorf("%s: %w", configuration.Pointer("storages", name), err))
 			continue
 		}
 		// The constructed storage is a closeable client of this invocation: the
@@ -345,10 +316,10 @@ func New(ctx context.Context, raw jsontext.Value, defs *configuration.Defaults, 
 		rets := map[model.RunKind]retention.Retention{}
 		for _, kind := range sortedKeys(si.Retention) {
 			inst := si.Retention[kind]
-			r, err := instances.BuildActive(ctx, e.loader, e.reg, retention.Kind, inst.Type, inst.Config,
+			r, err := instances.BuildActive(ctx, e.selection, e.reg, retention.Kind, inst.Type, inst.Config,
 				e.deps("retention", inst.Type, name))
 			if err != nil {
-				errs = append(errs, fmt.Errorf("/storages/%s/retention/%s: %w", name, kind, err))
+				errs = append(errs, fmt.Errorf("%s: %w", configuration.Pointer("storages", name, "retention", kind), err))
 				continue
 			}
 			e.track(r)
@@ -357,7 +328,7 @@ func New(ctx context.Context, raw jsontext.Value, defs *configuration.Defaults, 
 		e.storages = append(e.storages, &storageBinding{name: name, dest: dest, cfg: si, retention: rets})
 	}
 	for _, name := range sortedKeys(cfg.Sources) {
-		sb, err := e.buildSource(ctx, "sources", name, cfg.Sources[name])
+		sb, err := e.buildSource(ctx, runSourceSection, name, cfg.Sources[name])
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -366,7 +337,7 @@ func New(ctx context.Context, raw jsontext.Value, defs *configuration.Defaults, 
 	}
 	if cfg.Stage != nil {
 		for _, name := range sortedKeys(cfg.Stage.Sources) {
-			sb, err := e.buildSource(ctx, "stage.sources", name, cfg.Stage.Sources[name])
+			sb, err := e.buildSource(ctx, stageSourceSection, name, cfg.Stage.Sources[name])
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -376,7 +347,8 @@ func New(ctx context.Context, raw jsontext.Value, defs *configuration.Defaults, 
 	}
 	for _, name := range sortedKeys(cfg.Discoveries) {
 		inst := cfg.Discoveries[name]
-		d, err := build(e, ctx, discovery.Kind, "discovery", name, inst)
+		d, err := build(e, ctx, discovery.Kind, "discovery", name,
+			configuration.Pointer(sectionName("discovery"), name), inst)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -390,15 +362,16 @@ func New(ctx context.Context, raw jsontext.Value, defs *configuration.Defaults, 
 		// both fields are visible, before a run starts.
 		if ns, ok := d.(discovery.NodeScoped); ok && ns.NodeScoped() && writerIdentity(cfg) == "" {
 			errs = append(errs, fmt.Errorf(
-				"/discoveries/%s: node_scope is on and run/writer_identity is empty: state the stable writer id this node's runs carry, and one per peer sharing the prefix",
-				name))
+				"%s: node_scope is on and run/writer_identity is empty: state the stable writer id this node's runs carry, and one per peer sharing the prefix",
+				configuration.Pointer("discoveries", name)))
 		}
 	}
-	errs = append(errs, configuration.CheckRules(e.reg, e.active, cfg)...)
+	errs = append(errs, configuration.CheckRules(e.reg, e.selection, cfg)...)
 	errs = append(errs, e.checkRestoreApply()...)
 	for _, name := range sortedKeys(cfg.Notifiers) {
 		inst := cfg.Notifiers[name]
-		n, err := build(e, ctx, notifier.Kind, "notifier", name, inst)
+		n, err := build(e, ctx, notifier.Kind, "notifier", name,
+			configuration.Pointer(sectionName("notifier"), name), inst)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -406,7 +379,8 @@ func New(ctx context.Context, raw jsontext.Value, defs *configuration.Defaults, 
 		e.notifiers = append(e.notifiers, notifierBinding{name: name, inst: n})
 	}
 	if cfg.Catalog != nil {
-		c, err := build(e, ctx, catalog.Kind, "catalog", "catalog", *cfg.Catalog)
+		c, err := build(e, ctx, catalog.Kind, "catalog", "catalog",
+			configuration.Pointer("catalog"), *cfg.Catalog)
 		if err != nil {
 			errs = append(errs, err)
 		} else {
@@ -419,11 +393,13 @@ func New(ctx context.Context, raw jsontext.Value, defs *configuration.Defaults, 
 		errs = append(errs, err)
 	}
 	errs = append(errs, e.buildReporter(ctx))
-	errs = append(errs, e.buildLifecycle())
 	e.buildProtection()
 	e.backup = e.buildBackupWorkflow()
+	e.restore = e.buildRestoreWorkflow()
 	if err := errors.Join(errs...); err != nil {
-		_ = e.Close(ctx)
+		cctx, cancel := e.CloseContext(ctx)
+		defer cancel()
+		_ = e.Close(cctx)
 		return nil, err
 	}
 	return e, nil
@@ -481,7 +457,7 @@ func (e *Assembly) buildBackupWorkflow() *backup.Workflow {
 		Storages: storages, Discoveries: discoveries, Notifiers: notifiers,
 		Instances: e.instancesFor(scopeRun), Binaries: e.declaredBinaries,
 		BuildSource: func(ctx context.Context, typ, instance string, raw jsontext.Value) (source.Source, error) {
-			return instances.BuildActive(ctx, e.loader, e.reg, source.Kind, typ, raw, e.deps("source", typ, instance))
+			return instances.BuildActive(ctx, e.selection, e.reg, source.Kind, typ, raw, e.deps("source", typ, instance))
 		},
 		Log: e.log,
 	}, e.ledger)
@@ -500,20 +476,40 @@ func (e *Assembly) processorTypes() map[string]string {
 	return out
 }
 
+// retryOptions projects one configuration retry policy into execution.Options.
+func retryOptions(rt configuration.RetryConfig, unclassified pluginerrors.Class, log *slog.Logger) execution.Options {
+	return execution.Options{
+		Attempts:      rt.Attempts,
+		Initial:       rt.InitialDelay.Std(),
+		Max:           rt.MaxDelay.Std(),
+		MaxRetryAfter: rt.MaxRetryAfter.Std(),
+		Jitter:        rt.Jitter,
+		Unclassified:  unclassified,
+		Log:           log,
+	}
+}
+
+// providerConfig returns the merged partial settings block for one provider ID.
+func (e *Assembly) providerConfig(id string) (jsontext.Value, bool) {
+	if e.cfg == nil || e.cfg.Plugins == nil {
+		return nil, false
+	}
+	block, ok := e.cfg.Plugins.Config[id]
+	return block, ok
+}
+
 // buildLifecycle reads the cleanup budgets from the unified plugins root. The
 // defaults document fills the block; a hand-built test config without one runs
 // under zero bounds, which the shutdown path treats as "no grace configured".
 func (e *Assembly) buildLifecycle() error {
-	root, _ := configuration.ObjectOf(e.merged)
-	plugins, _ := configuration.ObjectOf(root["plugins"])
-	config, _ := configuration.ObjectOf(plugins["config"])
-	block, ok := config["lifecycle"]
+	block, ok := e.providerConfig(lifecycle.Spec.ID)
 	if !ok {
 		return nil
 	}
+	path := configuration.Pointer("plugins", "config", lifecycle.Spec.ID)
 	var lc lifecycle.Config
 	if err := configuration.Decode(block, &lc); err != nil {
-		return fmt.Errorf("/plugins/config/lifecycle: %w", err)
+		return fmt.Errorf("%s: %w", path, err)
 	}
 	if err := validateGrace(lc, e.cfg); err != nil {
 		return err
@@ -533,7 +529,7 @@ func validateGrace(lc lifecycle.Config, cfg *configuration.Config) error {
 		Join: lc.Join.Std(), Release: release, AbortTotal: lc.AbortTotal.Std(),
 		Close: lc.Close.Std(), Margin: lc.Margin.Std(),
 	}); err != nil {
-		return fmt.Errorf("/plugins/config/lifecycle: %w", err)
+		return fmt.Errorf("%s: %w", configuration.Pointer("plugins", "config", lifecycle.Spec.ID), err)
 	}
 	return nil
 }
@@ -579,23 +575,20 @@ func (e *Assembly) buildProtection() {
 // one (a test's hand-built document) leaves .Run.Previous empty, which is what
 // a run outside a compiled distribution would report.
 func (e *Assembly) buildReporter(ctx context.Context) error {
-	// The strict decode that ran before this call proved every level here is an
-	// object: a non-object file or a missing plugin root never reaches it.
-	root, _ := configuration.ObjectOf(e.merged)
-	plugins, _ := configuration.ObjectOf(root["plugins"])
-	config, _ := configuration.ObjectOf(plugins["config"])
-	block, ok := config["reporting"]
+	block, ok := e.providerConfig(reporting.Spec.ID)
 	if !ok {
 		return nil
 	}
+	path := configuration.Pointer("plugins", "config", reporting.Spec.ID)
 	var rc reporting.Config
 	if err := configuration.Decode(block, &rc); err != nil {
-		return fmt.Errorf("/plugins/config/reporting: %w", err)
+		return fmt.Errorf("%s: %w", path, err)
 	}
 	reporter, err := reporting.New(ctx, rc)
 	if err != nil {
-		return fmt.Errorf("/plugins/config/reporting: %w", err)
+		return fmt.Errorf("%s: %w", path, err)
 	}
+	e.track(reporter)
 	e.reporter = reporter
 	return nil
 }
@@ -647,7 +640,7 @@ func (e *Assembly) PreflightResults(ctx context.Context, req planning.Request) [
 		Binaries:    e.declaredBinaries,
 		Credential:  e.credentialCheck,
 		Build: func(ctx context.Context, typ, instance string, raw jsontext.Value) (source.Source, error) {
-			return instances.BuildActive(ctx, e.loader, e.reg, source.Kind, typ, raw, e.deps("source", typ, instance))
+			return instances.BuildActive(ctx, e.selection, e.reg, source.Kind, typ, raw, e.deps("source", typ, instance))
 		},
 		Check: e.checkSource,
 	})
@@ -810,23 +803,40 @@ func (e *Assembly) scopedChecks(ctx context.Context, p execution.Options, scope 
 	return out
 }
 
-func build[T any](e *Assembly, ctx context.Context, kind instances.Kind[T], kindName, name string, inst configuration.Instance) (T, error) {
+type sourceSection struct {
+	key       string
+	checkKind string
+	tokens    []string
+}
+
+func (s sourceSection) pointer(extra ...string) string {
+	return configuration.Pointer(append(slices.Clone(s.tokens), extra...)...)
+}
+
+var (
+	runSourceSection   = sourceSection{key: "sources", checkKind: "source", tokens: []string{"sources"}}
+	stageSourceSection = sourceSection{key: "stage.sources", checkKind: "stage_source", tokens: []string{"stage", "sources"}}
+)
+
+func build[T any](e *Assembly, ctx context.Context, kind instances.Kind[T], kindName, name, path string, inst configuration.Instance) (T, error) {
 	var zero T
-	t, err := instances.BuildActive(ctx, e.loader, e.reg, kind, inst.Type, inst.Config, e.deps(kindName, inst.Type, name))
+	t, err := instances.BuildActive(ctx, e.selection, e.reg, kind, inst.Type, inst.Config, e.deps(kindName, inst.Type, name))
 	if err != nil {
-		return zero, fmt.Errorf("/%s/%s: %w", sectionName(kindName), name, err)
+		return zero, fmt.Errorf("%s: %w", path, err)
 	}
 	e.track(t)
 	return t, nil
 }
 
-func (e *Assembly) buildSource(ctx context.Context, section, name string, si configuration.SourceInstance) (sourceBinding, error) {
-	s, err := instances.BuildActive(ctx, e.loader, e.reg, source.Kind, si.Type, si.Config, e.deps("source", si.Type, name))
+func (e *Assembly) buildSource(ctx context.Context, sec sourceSection, name string, si configuration.SourceInstance) (sourceBinding, error) {
+	path := sec.pointer(name)
+	s, err := instances.BuildActive(ctx, e.selection, e.reg, source.Kind, si.Type, si.Config, e.deps("source", si.Type, name))
 	if err != nil {
-		return sourceBinding{}, fmt.Errorf("/%s/%s: %w", section, name, err)
+		return sourceBinding{}, fmt.Errorf("%s: %w", path, err)
 	}
 	e.track(s)
-	procs, refs, err := e.resolvePipeline(ctx, "/"+section+"/"+name+"/pipeline", si.Pipeline)
+	pipelinePath := sec.pointer(name, "pipeline")
+	procs, refs, err := e.resolvePipeline(ctx, pipelinePath, si.Pipeline)
 	if err != nil {
 		return sourceBinding{}, err
 	}
@@ -838,26 +848,22 @@ func (e *Assembly) buildSource(ctx context.Context, section, name string, si con
 	if _, ok := s.(source.RecordedChain); ok {
 		if len(si.Pipeline) != 0 {
 			return sourceBinding{}, fmt.Errorf(
-				"/%s/%s: the source carries the chain of the process that produced its bytes (stage); its pipeline must be empty, not %v",
-				section, name, si.Pipeline)
+				"%s: the source carries the chain of the process that produced its bytes (stage); its pipeline must be empty, not %v",
+				path, si.Pipeline)
 		}
 	} else if si.Artifact.Sensitivity == model.SensitivitySecret {
 		seals, err := e.pipelineSeals(ctx, procs)
 		if err != nil {
-			return sourceBinding{}, fmt.Errorf("/%s/%s/pipeline: %w", section, name, err)
+			return sourceBinding{}, fmt.Errorf("%s: %w", pipelinePath, err)
 		}
 		if !seals {
 			return sourceBinding{}, fmt.Errorf(
-				"/%s/%s: a secret artifact's pipeline %v has no sealing processor; the run would refuse it before the first byte",
-				section, name, si.Pipeline)
+				"%s: a secret artifact's pipeline %v has no sealing processor; the run would refuse it before the first byte",
+				path, si.Pipeline)
 		}
 	}
-	checkKind := "source"
-	if section == "stage.sources" {
-		checkKind = "stage_source"
-	}
 	sb := sourceBinding{
-		name: name, checkKind: checkKind, typ: si.Type, inst: s, pipeline: pipelineName(refs),
+		name: name, checkKind: sec.checkKind, typ: si.Type, inst: s, pipeline: pipelineName(refs),
 		refs: refs, procs: procs, rateLimit: si.RateLimit,
 		artifact: model.Artifact{Name: si.Artifact.Name, Group: si.Artifact.Group,
 			Importance: si.Artifact.Importance, Sensitivity: si.Artifact.Sensitivity},
@@ -867,7 +873,7 @@ func (e *Assembly) buildSource(ctx context.Context, section, name string, si con
 	// fix the file, or warned about under a source type's published exception.
 	warning, err := e.checkCredentials(ctx, sb)
 	if err != nil {
-		return sourceBinding{}, fmt.Errorf("/%s/%s: %w", section, name, err)
+		return sourceBinding{}, fmt.Errorf("%s: %w", path, err)
 	}
 	if warning.Code != "" {
 		e.warnings = append(e.warnings, warning)
@@ -958,13 +964,15 @@ func (e *Assembly) resolvePipeline(ctx context.Context, path string, names []str
 	for i, ref := range names {
 		p, ok := e.processors[ref]
 		if !ok {
-			return nil, nil, fmt.Errorf("%s/%d: unknown processor instance %q (known: %v)", path, i, ref, sortedKeys(e.processors))
+			return nil, nil, fmt.Errorf("%s: unknown processor instance %q (known: %v)",
+				configuration.AppendPointer(path, strconv.Itoa(i)), ref, sortedKeys(e.processors))
 		}
 		// A processor that cannot encode is a fact about the configuration, not
 		// about the night: the pipeline is refused here, before anything runs.
 		if checker, ok := p.(processor.EncodeChecker); ok {
 			if err := checker.CheckEncode(ctx); err != nil {
-				return nil, nil, fmt.Errorf("%s/%d: processor %q: %w", path, i, ref, err)
+				return nil, nil, fmt.Errorf("%s: processor %q: %w",
+					configuration.AppendPointer(path, strconv.Itoa(i)), ref, err)
 			}
 		}
 		procs = append(procs, p)
@@ -1006,14 +1014,31 @@ func (e *Assembly) track(v any) {
 	}
 }
 
+// fallbackCloseBudget bounds partial-init rollback when lifecycle config itself
+// failed to decode or in raw tests with zero lifecycle.Config.
+const fallbackCloseBudget = 30 * time.Second
+
+func (e *Assembly) closeBudget() time.Duration {
+	if d := e.lifecycle.Close.Std(); d > 0 {
+		return d
+	}
+	return fallbackCloseBudget
+}
+
+// CloseContext returns a detached cleanup context bounded by the configured
+// close budget (or fallbackCloseBudget when unset).
+func (e *Assembly) CloseContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return lifecycle.CleanupContext(parent, e.closeBudget())
+}
+
+// Selection returns the immutable effective plugin selection resolved for this
+// assembly.
+func (e *Assembly) Selection() loader.Selection { return e.selection }
+
 // Close closes every instance this invocation built in reverse construction
-// order, joining errors. The role calls it after the operation returned; a
-// cancelled invocation closed the scope inside its cancel sequence, so a second
-// Close is a no-op.
-// Close closes every instance this invocation built, bounded by the caller's
-// context. An invocation whose join did not complete is poisoned: Close returns
-// lifecycle.ErrIncompleteJoin and closes nothing, because its clients may still
-// be in use.
+// order, bounded by the caller's context. An invocation whose join did not
+// complete is poisoned: Close returns lifecycle.ErrIncompleteJoin and closes
+// nothing, because its clients may still be in use.
 func (e *Assembly) Close(ctx context.Context) error { return e.scope.Close(ctx) }
 
 // Descriptors is the single source of documentation and JSON Schema.
@@ -1051,7 +1076,7 @@ func (e *Assembly) checkRestoreApply() []error {
 	}
 	var errs []error
 	for _, typ := range sortedKeys(e.cfg.Restore.Apply) {
-		path := "/restore/apply/" + typ
+		path := configuration.Pointer("restore", "apply", typ)
 		ct, known := e.reg.ConfigType(source.Kind.Name(), typ)
 		if !known {
 			errs = append(errs, fmt.Errorf("%s: no source type %q (known: %s)",
@@ -1330,27 +1355,27 @@ func fallbackRefs(refs *diagnosticReferences, section, name string) []indexedRef
 	return indexed
 }
 
-func pureReferenceErrors(cfg *configuration.Config, reg *instances.Registry, active configuration.Active, refs *diagnosticReferences) []error {
-	errs := configuration.CheckRules(reg, active, cfg)
+func pureReferenceErrors(cfg *configuration.Config, reg *instances.Registry, sel loader.Selection, refs *diagnosticReferences) []error {
+	errs := configuration.CheckRules(reg, sel, cfg)
 	known := func(kind, typ string) bool {
 		_, ok := reg.ConfigType(kind, typ)
 		return ok
 	}
-	typErr := func(section, kind, name, typ string) {
+	typErr := func(path, kind, typ string) {
 		if typ != "" && !known(kind, typ) {
-			errs = append(errs, fmt.Errorf("/%s/%s: unknown %s type %q (known: %s)",
-				section, name, kind, typ, strings.Join(reg.Types(kind), ", ")))
+			errs = append(errs, fmt.Errorf("%s: unknown %s type %q (known: %s)",
+				path, kind, typ, strings.Join(reg.Types(kind), ", ")))
 		}
 	}
-	pipelineErr := func(section, name string, fallback []string) {
-		indexed := fallbackRefs(refs, section, name)
+	pipelineErr := func(sec sourceSection, name string, fallback []string) {
+		indexed := fallbackRefs(refs, sec.key, name)
 		if indexed == nil {
 			for i, ref := range fallback {
 				if _, ok := cfg.Processors[ref]; ok {
 					continue
 				}
-				errs = append(errs, fmt.Errorf("/%s/%s/pipeline/%d: unknown processor instance %q (known: %v)",
-					section, name, i, ref, sortedKeys(cfg.Processors)))
+				errs = append(errs, fmt.Errorf("%s: unknown processor instance %q (known: %v)",
+					sec.pointer(name, "pipeline", strconv.Itoa(i)), ref, sortedKeys(cfg.Processors)))
 			}
 			return
 		}
@@ -1358,42 +1383,42 @@ func pureReferenceErrors(cfg *configuration.Config, reg *instances.Registry, act
 			if _, ok := cfg.Processors[ref.name]; ok {
 				continue
 			}
-			errs = append(errs, fmt.Errorf("/%s/%s/pipeline/%d: unknown processor instance %q (known: %v)",
-				section, name, ref.index, ref.name, sortedKeys(cfg.Processors)))
+			errs = append(errs, fmt.Errorf("%s: unknown processor instance %q (known: %v)",
+				sec.pointer(name, "pipeline", strconv.Itoa(ref.index)), ref.name, sortedKeys(cfg.Processors)))
 		}
 	}
 	for _, name := range sortedKeys(cfg.Processors) {
-		typErr("processors", "processor", name, cfg.Processors[name].Type)
+		typErr(configuration.Pointer("processors", name), "processor", cfg.Processors[name].Type)
 	}
 	for _, name := range sortedKeys(cfg.Sources) {
 		si := cfg.Sources[name]
-		typErr("sources", "source", name, si.Type)
-		pipelineErr("sources", name, si.Pipeline)
+		typErr(runSourceSection.pointer(name), "source", si.Type)
+		pipelineErr(runSourceSection, name, si.Pipeline)
 	}
 	if cfg.Stage != nil {
 		for _, name := range sortedKeys(cfg.Stage.Sources) {
 			si := cfg.Stage.Sources[name]
-			typErr("stage.sources", "source", name, si.Type)
-			pipelineErr("stage.sources", name, si.Pipeline)
+			typErr(stageSourceSection.pointer(name), "source", si.Type)
+			pipelineErr(stageSourceSection, name, si.Pipeline)
 		}
 	}
 	for _, name := range sortedKeys(cfg.Discoveries) {
-		typErr("discoveries", "discovery", name, cfg.Discoveries[name].Type)
+		typErr(configuration.Pointer("discoveries", name), "discovery", cfg.Discoveries[name].Type)
 	}
 	for _, name := range sortedKeys(cfg.Notifiers) {
-		typErr("notifiers", "notifier", name, cfg.Notifiers[name].Type)
+		typErr(configuration.Pointer("notifiers", name), "notifier", cfg.Notifiers[name].Type)
 	}
 	for _, name := range sortedKeys(cfg.Storages) {
 		si := cfg.Storages[name]
-		typErr("storages", "storage", name, si.Type)
+		typErr(configuration.Pointer("storages", name), "storage", si.Type)
 		for _, kind := range sortedKeys(si.Retention) {
 			if inst := si.Retention[kind]; inst != nil {
-				typErr("storages/"+name+"/retention", "retention", kind, inst.Type)
+				typErr(configuration.Pointer("storages", name, "retention", kind), "retention", inst.Type)
 			}
 		}
 	}
 	if cfg.Catalog != nil {
-		typErr("catalogs", "catalog", "catalog", cfg.Catalog.Type)
+		typErr(configuration.Pointer("catalog"), "catalog", cfg.Catalog.Type)
 	}
 	return errs
 }

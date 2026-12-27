@@ -210,10 +210,9 @@ func testRoleRun(context.Context, loader.Session) int { return 0 }
 
 func testRoleDisabled(loader.Session) int { return 1 }
 
-// syncLoader declares every factory the test has registered since NewWorld as
+// SyncLoader declares every factory the test has registered since NewWorld as
 // a compiled plugin of the test distribution, so a run-time registration is
-// selectable exactly like the harness's own fakes. It resets the selection to
-// all-active; the assembly's Resolve applies the configuration's list next.
+// selectable exactly like the harness's own fakes.
 func (w *World) SyncLoader() {
 	compiled := map[string]bool{}
 	for _, p := range loader.Plugins(w.Loader) {
@@ -231,7 +230,6 @@ func (w *World) SyncLoader() {
 			must.Do(0, loader.Add(w.Loader, loader.Spec{ID: id}, func(*loader.Registry) error { return nil }))
 		}
 	}
-	_ = loader.ApplySelection(w.Loader, nil)
 }
 
 func (w *World) StorageFor(name string) storage.Storage {
@@ -276,7 +274,7 @@ func ConfigRun(spoolDir string) map[string]any {
 		"holder_uid_env":            "",
 		"writer_identity":           "",
 		"retry": map[string]any{
-			"attempts": 3, "initial_delay": "1ms", "max_delay": "5ms", "jitter": 0,
+			"attempts": 3, "initial_delay": "1ms", "max_delay": "5ms", "jitter": 0, "max_retry_after": "2m",
 		},
 	}
 }
@@ -477,13 +475,16 @@ func (c *CredentialSource) CredentialPolicy(ctx context.Context) (source.Credent
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	c.mu.Lock()
 	c.PolicyCalls++
+	c.mu.Unlock()
 	return c.Verdict, c.PolicyErr
 }
 
 func (f *Source) Dump(ctx context.Context, dst io.Writer) error {
 	f.mu.Lock()
 	f.Dumps++
+	dumps := f.Dumps
 	f.mu.Unlock()
 	if f.DumpPanic {
 		panic("test source panic")
@@ -494,7 +495,7 @@ func (f *Source) Dump(ctx context.Context, dst io.Writer) error {
 	if f.DumpErr != nil {
 		return f.DumpErr
 	}
-	if f.Dumps == 1 && f.DumpOnce != nil {
+	if dumps == 1 && f.DumpOnce != nil {
 		return f.DumpOnce
 	}
 	if f.DumpDelay > 0 {
@@ -524,6 +525,7 @@ func (f *Source) Check(ctx context.Context) error {
 }
 
 type Processor struct {
+	mu        sync.Mutex
 	Seals     bool
 	Ext       string
 	EncodeErr error
@@ -536,8 +538,11 @@ type Processor struct {
 }
 
 func (p *Processor) Check(context.Context) error {
+	p.mu.Lock()
 	p.Checks++
-	if p.Checks == 1 && p.CheckOnce != nil {
+	n := p.Checks
+	p.mu.Unlock()
+	if n == 1 && p.CheckOnce != nil {
 		return p.CheckOnce
 	}
 	return p.CheckErr
@@ -579,6 +584,7 @@ func (p *Processor) Decode(ctx context.Context, dst io.Writer, src io.Reader) er
 }
 
 type Discovery struct {
+	mu        sync.Mutex
 	Found     []discovery.Found
 	Err       error
 	ErrOnce   error
@@ -596,8 +602,11 @@ func (d *Discovery) Discover(ctx context.Context) ([]discovery.Found, error) {
 	if Err := ctx.Err(); Err != nil {
 		return nil, Err
 	}
+	d.mu.Lock()
 	d.Discovers++
-	if d.Discovers == 1 && d.ErrOnce != nil {
+	n := d.Discovers
+	d.mu.Unlock()
+	if n == 1 && d.ErrOnce != nil {
 		return nil, d.ErrOnce
 	}
 	if d.Err != nil {

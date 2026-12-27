@@ -17,6 +17,7 @@ type plugin struct {
 	dir      string   // module-relative slash directory
 	name     string   // package name
 	id       string   // Spec.ID; a factory derives it from its kind and type
+	factory  bool     // Spec.Factory
 	summary  string   // Spec.Summary
 	floor    bool     // Spec.Floor
 	requires []string // Spec.Requires
@@ -41,6 +42,10 @@ func load(root string) ([]*plugin, error) {
 	if err != nil {
 		return nil, err
 	}
+	return loadTree(tree)
+}
+
+func loadTree(tree *pluginmeta.Tree) ([]*plugin, error) {
 	out := make([]*plugin, 0, len(tree.Packages))
 	byPath := make(map[string]*plugin, len(tree.Packages))
 	for _, pkg := range tree.Packages {
@@ -61,6 +66,7 @@ func load(root string) ([]*plugin, error) {
 			dir:      pkg.Dir,
 			name:     pkg.Name,
 			id:       pkg.Spec.ID,
+			factory:  pkg.Spec.Factory,
 			summary:  pkg.Spec.Summary,
 			floor:    pkg.Spec.Floor,
 			requires: pkg.Spec.Requires,

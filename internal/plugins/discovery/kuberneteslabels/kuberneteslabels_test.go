@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1544,4 +1545,273 @@ func TestExclusionGroupsNameWhatWouldHaveProducedTheObject(t *testing.T) {
 			t.Errorf("%s: kind=%q group=%q, want kind=%q group=%q", name, f.Excluded, f.ExcludedGroup, w.kind, w.group)
 		}
 	}
+}
+
+// TestCheckSkipsSecretsConfigMapsAndPVs: Check validates listing and
+// min_matches only — it does not read Secrets, ConfigMaps or PVs and creates
+// nothing under secrets_path.
+func TestCheckSkipsSecretsConfigMapsAndPVs(t *testing.T) {
+	srv := kubeapitest.New(t)
+	srv.AddSecret("ns", "pw-secret", map[string]string{"PW": "s3cret"})
+	srv.AddConfigMap("ns", "conf", map[string]string{"DB": "app"})
+	srv.AddPod(pod("ns", "db-0", map[string]string{"backup.example/type": "database"}, "Running",
+		container{
+			Name: "postgres",
+			Env: []envVar{
+				{Name: "PW", ValueFrom: map[string]any{"secretKeyRef": map[string]any{"name": "pw-secret", "key": "PW"}}},
+				{Name: "DB", ValueFrom: map[string]any{"configMapKeyRef": map[string]any{"name": "conf", "key": "DB"}}},
+			},
+		}))
+	srv.AddPVC(boundPVC("ns", "data", map[string]string{"backup.example/type": "pvc"}, "Bound", "pv-data"))
+
+	podRule := simpleRule("databases", "pods", "backup.example/type=database", "Running")
+	podRule.MinMatches = 1
+	podRule.Source.Config = map[string]any{
+		"password": map[string]any{"file": `{{ envFile 0 "PW" }}`},
+		"database": `{{ envValue 0 "DB" }}`,
+	}
+	volRule := simpleRule("volumes", "persistentvolumeclaims", "backup.example/type=pvc", "Bound")
+	volRule.MinMatches = 1
+	volRule.Source.Config = map[string]any{"root": `{{ volumePath }}`}
+
+	secretsDir := t.TempDir()
+	d := newDiscovererIn(t, srv, secretsDir, 500, podRule, volRule)
+	if err := check(t, d); err != nil {
+		t.Fatalf("Check = %v, want nil", err)
+	}
+	for _, key := range []string{"secrets/ns/pw-secret", "configmaps/ns/conf", "persistentvolumes"} {
+		if got := srv.Calls(key); got != 0 {
+			t.Errorf("Check called %s %d times, want 0", key, got)
+		}
+	}
+	entries, err := os.ReadDir(secretsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("Check created entries in secrets_path: %v", entries)
+	}
+}
+
+// TestSecretAndConfigMapCachedPerCollect: repeated references to the same
+// Secret or ConfigMap within one Discover hit the API once, including failures,
+// and the next Discover fetches fresh.
+func TestSecretAndConfigMapCachedPerCollect(t *testing.T) {
+	t.Run("success cached across env vars and pods", func(t *testing.T) {
+		srv := kubeapitest.New(t)
+		srv.AddSecret("ns", "shared-sec", map[string]string{"PW": "s3cret"})
+		srv.AddConfigMap("ns", "shared-cm", map[string]string{"DB": "app"})
+		for _, name := range []string{"db-0", "db-1", "db-2"} {
+			srv.AddPod(pod("ns", name, map[string]string{"backup.example/type": "database"}, "Running",
+				container{
+					Name: "postgres",
+					Env: []envVar{
+						{Name: "PW1", ValueFrom: map[string]any{"secretKeyRef": map[string]any{"name": "shared-sec", "key": "PW"}}},
+						{Name: "PW2", ValueFrom: map[string]any{"secretKeyRef": map[string]any{"name": "shared-sec", "key": "PW"}}},
+						{Name: "PW3", ValueFrom: map[string]any{"secretKeyRef": map[string]any{"name": "shared-sec", "key": "PW"}}},
+						{Name: "DB1", ValueFrom: map[string]any{"configMapKeyRef": map[string]any{"name": "shared-cm", "key": "DB"}}},
+						{Name: "DB2", ValueFrom: map[string]any{"configMapKeyRef": map[string]any{"name": "shared-cm", "key": "DB"}}},
+						{Name: "DB3", ValueFrom: map[string]any{"configMapKeyRef": map[string]any{"name": "shared-cm", "key": "DB"}}},
+					},
+				}))
+		}
+		rule := simpleRule("databases", "pods", "backup.example/type=database", "Running")
+		rule.Source.Config = map[string]any{
+			"p1": `{{ envValue 0 "PW1" }}`,
+			"p2": `{{ envValue 0 "PW2" }}`,
+			"p3": `{{ envValue 0 "PW3" }}`,
+			"d1": `{{ envValue 0 "DB1" }}`,
+			"d2": `{{ envValue 0 "DB2" }}`,
+			"d3": `{{ envValue 0 "DB3" }}`,
+		}
+		found := discover(t, newDiscoverer(t, srv, rule))
+		if len(found) != 3 {
+			t.Fatalf("found %d sources, want 3", len(found))
+		}
+		for _, f := range found {
+			if f.Problem != "" {
+				t.Fatalf("%s problem = %q, want empty", f.Name, f.Problem)
+			}
+		}
+		if got := srv.Calls("secrets/ns/shared-sec"); got != 1 {
+			t.Fatalf("GetSecret calls = %d, want 1", got)
+		}
+		if got := srv.Calls("configmaps/ns/shared-cm"); got != 1 {
+			t.Fatalf("GetConfigMap calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("failure cached within one collect and refetched on next", func(t *testing.T) {
+		srv := kubeapitest.New(t)
+		srv.AddSecret("ns", "bad-sec", map[string]string{"PW": "s3cret"})
+		srv.AddConfigMap("ns", "bad-cm", map[string]string{"DB": "app"})
+		srv.Fail("secrets/ns/bad-sec", 500)
+		srv.Fail("configmaps/ns/bad-cm", 500)
+		for _, name := range []string{"db-0", "db-1", "db-2"} {
+			srv.AddPod(pod("ns", name, map[string]string{"backup.example/type": "database"}, "Running",
+				container{
+					Name: "postgres",
+					Env: []envVar{
+						{Name: "PW", ValueFrom: map[string]any{"secretKeyRef": map[string]any{"name": "bad-sec", "key": "PW"}}},
+						{Name: "DB", ValueFrom: map[string]any{"configMapKeyRef": map[string]any{"name": "bad-cm", "key": "DB"}}},
+					},
+				}))
+		}
+		secRule := simpleRule("sec-dbs", "pods", "backup.example/type=database", "Running")
+		secRule.Source.Config = map[string]any{"p": `{{ envValue 0 "PW" }}`}
+		cmRule := simpleRule("cm-dbs", "pods", "backup.example/type=database", "Running")
+		cmRule.Source.Config = map[string]any{"d": `{{ envValue 0 "DB" }}`}
+		d := newDiscoverer(t, srv, secRule, cmRule)
+
+		first := discover(t, d)
+		if len(first) != 6 {
+			t.Fatalf("first found %d sources, want 6", len(first))
+		}
+		for _, f := range first {
+			if !strings.Contains(f.Problem, "500") || !f.ProblemRetryable {
+				t.Fatalf("first %s = %+v, want retryable 500 problem", f.Name, f)
+			}
+		}
+		if got := srv.Calls("secrets/ns/bad-sec"); got != 1 {
+			t.Fatalf("first GetSecret calls = %d, want 1", got)
+		}
+		if got := srv.Calls("configmaps/ns/bad-cm"); got != 1 {
+			t.Fatalf("first GetConfigMap calls = %d, want 1", got)
+		}
+
+		srv.Fail("secrets/ns/bad-sec", 0)
+		srv.Fail("configmaps/ns/bad-cm", 0)
+		second := discover(t, d)
+		if len(second) != 6 {
+			t.Fatalf("second found %d sources, want 6", len(second))
+		}
+		for _, f := range second {
+			if f.Problem != "" {
+				t.Fatalf("second %s problem = %q, want empty after recovery", f.Name, f.Problem)
+			}
+		}
+		if got := srv.Calls("secrets/ns/bad-sec"); got != 2 {
+			t.Fatalf("second GetSecret calls = %d, want 2", got)
+		}
+		if got := srv.Calls("configmaps/ns/bad-cm"); got != 2 {
+			t.Fatalf("second GetConfigMap calls = %d, want 2", got)
+		}
+	})
+}
+
+// TestCloseRemovesSecretSubdirAndIsIdempotent: Close removes the run-* secret
+// subdirectory while leaving secrets_path itself intact, and is safe both
+// before any Discover and when called repeatedly.
+func TestCloseRemovesSecretSubdirAndIsIdempotent(t *testing.T) {
+	srv := kubeapitest.New(t)
+	srv.AddSecret("ns", "pw", map[string]string{"PW": "s3cret"})
+	srv.AddPod(pod("ns", "db-0", map[string]string{"backup.example/type": "database"}, "Running",
+		container{Name: "postgres", Env: []envVar{
+			{Name: "PW", ValueFrom: map[string]any{"secretKeyRef": map[string]any{"name": "pw", "key": "PW"}}},
+		}}))
+	rule := simpleRule("databases", "pods", "backup.example/type=database", "Running")
+	rule.Source.Config = map[string]any{"password": map[string]any{"file": `{{ envFile 0 "PW" }}`}}
+
+	secretsDir := t.TempDir()
+	d := newDiscovererIn(t, srv, secretsDir, 500, rule)
+	closer, ok := d.(*kuberneteslabels.Discoverer)
+	if !ok {
+		t.Fatalf("discoverer type = %T, want *kuberneteslabels.Discoverer", d)
+	}
+	if err := closer.Close(); err != nil {
+		t.Fatalf("Close before Discover = %v, want nil", err)
+	}
+
+	found := discover(t, d)
+	if len(found) != 1 || found[0].Problem != "" {
+		t.Fatalf("Discover = %+v", found)
+	}
+	entries, err := os.ReadDir(secretsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), "run-") || !entries[0].IsDir() {
+		t.Fatalf("secrets_path entries = %v, want one run-* directory", entries)
+	}
+
+	if err := closer.Close(); err != nil {
+		t.Fatalf("first Close = %v, want nil", err)
+	}
+	if err := closer.Close(); err != nil {
+		t.Fatalf("second Close = %v, want nil", err)
+	}
+	entries, err = os.ReadDir(secretsDir)
+	if err != nil {
+		t.Fatalf("secrets_path must stay intact after Close: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("secrets_path still holds %v after Close", entries)
+	}
+}
+
+// TestConcurrentAccessAndAcquireCancellation: concurrent Check and Discover
+// serialize cleanly under -race, and a caller whose context expires while
+// waiting on the semaphore returns ctx.Err() without blocking for the holder.
+func TestConcurrentAccessAndAcquireCancellation(t *testing.T) {
+	srv := kubeapitest.New(t)
+	srv.AddPod(pod("ns", "db-0", map[string]string{"backup.example/type": "database"}, "Running"))
+	rule := simpleRule("databases", "pods", "backup.example/type=database", "Running")
+	d := newDiscoverer(t, srv, rule)
+
+	t.Run("cancelled waiter returns immediately", func(t *testing.T) {
+		srv.Hold = map[string]time.Duration{"pods": 300 * time.Millisecond}
+		defer func() { srv.Hold = nil }()
+		base := srv.Calls("pods")
+		done := make(chan error, 1)
+		go func() {
+			_, err := d.Discover(context.Background())
+			done <- err
+		}()
+		for srv.Calls("pods") < base+1 {
+			time.Sleep(2 * time.Millisecond)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := d.Discover(ctx)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("waiting Discover = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("waiting Discover blocked for %v instead of returning on ctx.Done", elapsed)
+		}
+		checkCtx, checkCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer checkCancel()
+		if err := d.(instances.Checker).Check(checkCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("waiting Check = %v, want context.DeadlineExceeded", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("holding Discover = %v, want nil", err)
+		}
+	})
+
+	t.Run("concurrent Discover and Check serialize", func(t *testing.T) {
+		var wg sync.WaitGroup
+		errs := make(chan error, 4)
+		for range 2 {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, err := d.Discover(context.Background())
+				errs <- err
+			}()
+			go func() {
+				defer wg.Done()
+				errs <- check(t, d)
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent call = %v, want nil", err)
+			}
+		}
+	})
 }

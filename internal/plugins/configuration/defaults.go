@@ -135,7 +135,7 @@ func distributionDocErrors(n int, obj map[string]jsontext.Value) []error {
 	var errs []error
 	for _, name := range sortedKeys(obj) {
 		if name != "plugins" {
-			errs = append(errs, fmt.Errorf("defaults document %d: /%s — a distribution's own document may only carry `plugins.config` blocks of its own plugins", n, name))
+			errs = append(errs, fmt.Errorf("defaults document %d: %s — a distribution's own document may only carry `plugins.config` blocks of its own plugins", n, Pointer(name)))
 			continue
 		}
 		plugins, ok := ObjectOf(obj[name])
@@ -145,7 +145,7 @@ func distributionDocErrors(n int, obj map[string]jsontext.Value) []error {
 		}
 		for _, key := range sortedKeys(plugins) {
 			if key != "config" {
-				errs = append(errs, fmt.Errorf("defaults document %d: /plugins/%s — a distribution's own document may only carry `plugins.config` blocks of its own plugins", n, key))
+				errs = append(errs, fmt.Errorf("defaults document %d: %s — a distribution's own document may only carry `plugins.config` blocks of its own plugins", n, Pointer("plugins", key)))
 			}
 		}
 	}
@@ -267,7 +267,7 @@ func withoutValues(t reflect.Type, example, block jsontext.Value) jsontext.Value
 // InstanceBlock returns the `instance.<kind>` envelope — the fields every
 // instance of that kind carries.
 func (d *Defaults) InstanceBlock(kind string) jsontext.Value {
-	return d.Get("/instance/" + kind)
+	return d.Get(Pointer("instance", kind))
 }
 
 // Merge merges the defaults under one configuration document and returns the
@@ -291,8 +291,7 @@ func (d *Defaults) Merge(schema Schema, raw jsontext.Value) (jsontext.Value, []s
 	if d == nil || len(d.doc) == 0 {
 		return raw, nil, nil
 	}
-	user, ok := ObjectOf(raw)
-	if !ok {
+	if _, ok := ObjectOf(raw); !ok {
 		return raw, nil, nil // not an object: the strict decoder reports the shape
 	}
 	def, _ := ObjectOf(d.doc)
@@ -303,7 +302,7 @@ func (d *Defaults) Merge(schema Schema, raw jsontext.Value) (jsontext.Value, []s
 		}
 		configDef[name] = val
 	}
-	merged, pointers := mergeValue(reflect.TypeFor[Config](), encode(configDef), encode(user), "")
+	merged, pointers := mergeValue(reflect.TypeFor[Config](), encode(configDef), raw, "")
 	// mergeValue over the configuration struct always answers an object.
 	mergedObj, _ := ObjectOf(merged)
 
@@ -379,7 +378,7 @@ func pluginsConfigFrom(plugins jsontext.Value) map[string]jsontext.Value {
 func checkPluginBlocks(schema Schema, blocks map[string]jsontext.Value) []error {
 	var errs []error
 	for _, id := range sortedKeys(blocks) {
-		at := ptr("/plugins/config", id)
+		at := Pointer("plugins", "config", id)
 		if !ValidID(id) {
 			errs = append(errs, fmt.Errorf("%s: not a plugin ID (a factory kind/type of a known kind, or a stable name)", at))
 			continue
@@ -424,7 +423,7 @@ func mergePlugins(schema Schema, def, user jsontext.Value) (map[string]jsontext.
 		}
 		if val, present := defObj[key]; present {
 			out[key] = val
-			pointers = append(pointers, leafPointers(val, "/plugins/"+key)...)
+			pointers = append(pointers, leafPointers(val, Pointer("plugins", key))...)
 		}
 	}
 	defBlocks, _ := ObjectOf(defObj["config"])
@@ -439,7 +438,7 @@ func mergePlugins(schema Schema, def, user jsontext.Value) (map[string]jsontext.
 	if len(ids) > 0 {
 		blocks := map[string]jsontext.Value{}
 		for _, id := range sortedKeys(ids) {
-			at := ptr("/plugins/config", id)
+			at := Pointer("plugins", "config", id)
 			defBlock, hasDef := defBlocks[id]
 			userBlock, hasUser := userBlocks[id]
 			switch {
@@ -493,7 +492,7 @@ func mergeInstances(schema Schema, def map[string]jsontext.Value, doc jsontext.V
 			if !ok {
 				continue
 			}
-			out, ptrs := mergeInstance(def, schema, userBlocks, defBlocks, sec, entry, "/"+sec.json)
+			out, ptrs := mergeInstance(def, schema, userBlocks, defBlocks, sec, entry, Pointer(sec.json))
 			merged[sec.json] = out
 			pointers = append(pointers, ptrs...)
 			continue
@@ -502,7 +501,7 @@ func mergeInstances(schema Schema, def map[string]jsontext.Value, doc jsontext.V
 		if !ok {
 			continue
 		}
-		out, ptrs := mergeEntries(schema, def, userBlocks, defBlocks, sec, entries, "/"+sec.json)
+		out, ptrs := mergeEntries(schema, def, userBlocks, defBlocks, sec, entries, Pointer(sec.json))
 		merged[sec.json] = out
 		pointers = append(pointers, ptrs...)
 	}
@@ -526,7 +525,7 @@ func mergeInstances(schema Schema, def map[string]jsontext.Value, doc jsontext.V
 				if !ok {
 					continue
 				}
-				out, ptrs := mergeInstance(def, schema, userBlocks, defBlocks, sec, inst, ptr(ptr(ptr("/storages", name), "retention"), kind))
+				out, ptrs := mergeInstance(def, schema, userBlocks, defBlocks, sec, inst, Pointer("storages", name, "retention", kind))
 				ret[kind] = out
 				pointers = append(pointers, ptrs...)
 			}
@@ -558,7 +557,7 @@ func mergeEntries(schema Schema, def map[string]jsontext.Value, userBlocks, defB
 		if !ok {
 			continue
 		}
-		out, ptrs := mergeInstance(def, schema, userBlocks, defBlocks, sec, entry, ptr(path, name))
+		out, ptrs := mergeInstance(def, schema, userBlocks, defBlocks, sec, entry, AppendPointer(path, name))
 		entries[name] = out
 		pointers = append(pointers, ptrs...)
 	}
@@ -592,7 +591,7 @@ func mergeInstance(def map[string]jsontext.Value, schema Schema, userBlocks, def
 		return out, pointers // the check refused an unregistered type at load
 	}
 	merged, _ := ObjectOf(out)
-	at := path + "/config"
+	at := AppendPointer(path, "config")
 	cfg, present := merged["config"]
 	// The deployment's own settings merge under the entry's config first: an
 	// instance value outranks them, and both outrank the embedded defaults. An
@@ -600,12 +599,12 @@ func mergeInstance(def map[string]jsontext.Value, schema Schema, userBlocks, def
 	// layer still applies.
 	userCfg := cfg
 	if !present {
-		userCfg = encode(map[string]jsontext.Value{})
+		userCfg = jsontext.Value("{}")
 	}
 	if len(userBlock) > 0 {
-		userCfg, _ = mergeValue(cfgType, encode(userBlock), userCfg, at)
+		userCfg, _ = mergeValue(cfgType, userBlock, userCfg, at)
 	}
-	effective, ptrs := mergeValue(cfgType, encode(defBlock), userCfg, at)
+	effective, ptrs := mergeValue(cfgType, defBlock, userCfg, at)
 	pointers = append(pointers, ptrs...)
 	if present || len(userBlock) > 0 || len(defBlock) > 0 {
 		merged["config"] = effective
@@ -668,16 +667,16 @@ func (d *Defaults) mergeRuleSources(schema Schema, doc jsontext.Value, userBlock
 			// object, so the deployment layer still applies.
 			base := rs.Config
 			if len(base) == 0 {
-				base = encode(map[string]jsontext.Value{})
+				base = jsontext.Value("{}")
 			}
-			userCfg, _ := mergeValue(cfgType, encode(userBlock), base, "")
-			ruleConfig, ptrs := mergeValue(cfgType, encode(defBlock), userCfg, "")
+			userCfg, _ := mergeValue(cfgType, userBlock, base, "")
+			ruleConfig, ptrs := mergeValue(cfgType, defBlock, userCfg, "")
 			if len(ruleConfig) == 0 || bytes.Equal(ruleConfig, rs.Config) {
 				continue // the three layers changed nothing
 			}
 			// A rule's paths are pointers inside the discovery's own config,
 			// which is the entry's config key.
-			at := ptr(ptr("/discoveries", name), "config") + rs.ConfigPath
+			at := Pointer("discoveries", name, "config") + rs.ConfigPath
 			candidate, err := setAtCreate(out, at, ruleConfig)
 			if err != nil {
 				// The hook named a path the document does not hold: the
@@ -732,7 +731,7 @@ func mergeValue(t reflect.Type, def, user jsontext.Value, path string) (jsontext
 				if !present || ft.Kind() != reflect.Slice {
 					continue // a default never creates a list or an element of one
 				}
-				merged, ptrs := mergeElements(ft.Elem(), defObj[key], list, path+"/"+base)
+				merged, ptrs := mergeElements(ft.Elem(), defObj[key], list, AppendPointer(path, base))
 				out[base] = merged
 				pointers = append(pointers, ptrs...)
 				continue
@@ -742,7 +741,7 @@ func mergeValue(t reflect.Type, def, user jsontext.Value, path string) (jsontext
 				continue
 			}
 			if userVal, present := userObj[key]; present {
-				merged, ptrs := mergeValue(f.Type, defObj[key], userVal, path+"/"+key)
+				merged, ptrs := mergeValue(f.Type, defObj[key], userVal, AppendPointer(path, key))
 				out[key] = merged
 				pointers = append(pointers, ptrs...)
 				continue
@@ -751,7 +750,7 @@ func mergeValue(t reflect.Type, def, user jsontext.Value, path string) (jsontext
 				continue
 			}
 			out[key] = defObj[key]
-			pointers = append(pointers, leafPointers(defObj[key], ptr(path, key))...)
+			pointers = append(pointers, leafPointers(defObj[key], AppendPointer(path, key))...)
 		}
 		return encode(out), pointers
 	case reflect.Map:
@@ -763,13 +762,13 @@ func mergeValue(t reflect.Type, def, user jsontext.Value, path string) (jsontext
 		}
 		for _, key := range sortedKeys(defObj) {
 			if userVal, present := userObj[key]; present {
-				merged, ptrs := mergeValue(t.Elem(), defObj[key], userVal, ptr(path, key))
+				merged, ptrs := mergeValue(t.Elem(), defObj[key], userVal, AppendPointer(path, key))
 				out[key] = merged
 				pointers = append(pointers, ptrs...)
 				continue
 			}
 			out[key] = defObj[key]
-			pointers = append(pointers, leafPointers(defObj[key], ptr(path, key))...)
+			pointers = append(pointers, leafPointers(defObj[key], AppendPointer(path, key))...)
 		}
 		return encode(out), pointers
 	}
@@ -788,7 +787,7 @@ func mergeElements(elem reflect.Type, block, user jsontext.Value, path string) (
 	out := make([]jsontext.Value, len(userItems))
 	var pointers []string
 	for i := range userItems {
-		merged, ptrs := mergeValue(elem, block, userItems[i], fmt.Sprintf("%s/%d", path, i))
+		merged, ptrs := mergeValue(elem, block, userItems[i], AppendPointer(path, strconv.Itoa(i)))
 		out[i] = merged
 		pointers = append(pointers, ptrs...)
 	}
@@ -811,7 +810,7 @@ func leafPointers(val jsontext.Value, path string) []string {
 		if strings.HasSuffix(name, "[]") {
 			continue
 		}
-		out = append(out, leafPointers(obj[name], ptr(path, name))...)
+		out = append(out, leafPointers(obj[name], AppendPointer(path, name))...)
 	}
 	return out
 }
@@ -848,17 +847,17 @@ func checkDefaults(schema Schema, doc jsontext.Value) []error {
 	for _, name := range sortedKeys(instances) {
 		sec, known := sectionForKind(Kind(name))
 		if !known {
-			errs = append(errs, fmt.Errorf("/instance/%s: the configuration has no such section (kinds: %s)", name, strings.Join(kindNames(), ", ")))
+			errs = append(errs, fmt.Errorf("%s: the configuration has no such section (kinds: %s)", Pointer("instance", name), strings.Join(kindNames(), ", ")))
 			continue
 		}
 		if block, ok := ObjectOf(instances[name]); ok {
 			if _, has := block["config"]; has {
-				errs = append(errs, fmt.Errorf("/instance/%s/config: a plugin config default belongs under plugins.config/<ID>; an envelope carries the fields every instance of that kind carries", name))
+				errs = append(errs, fmt.Errorf("%s: a plugin config default belongs under plugins.config/<ID>; an envelope carries the fields every instance of that kind carries", Pointer("instance", name, "config")))
 				continue
 			}
 		}
-		at := "/" + sec.json
-		if !sec.single {
+		at := Pointer(strings.Split(sec.json, "/")...)
+		if !sec.single && !strings.HasSuffix(sec.json, "/*") {
 			at += "/*"
 		}
 		errs = append(errs, walkValue(sec.elem, instances[name], at)...)
@@ -872,11 +871,11 @@ func checkDefaults(schema Schema, doc jsontext.Value) []error {
 	plugins, _ := ObjectOf(obj["plugins"])
 	blocks, _ := ObjectOf(plugins["config"])
 	for _, id := range sortedKeys(blocks) {
+		at := Pointer("plugins", "config", id)
 		if !ValidID(id) {
-			errs = append(errs, fmt.Errorf("/plugins/config/%s: not a plugin ID (a factory kind/type of a known kind, or a stable name)", id))
+			errs = append(errs, fmt.Errorf("%s: not a plugin ID (a factory kind/type of a known kind, or a stable name)", at))
 			continue
 		}
-		at := ptr("/plugins/config", id)
 		kind, typ, factory := ParseID(id)
 		if factory {
 			t, ok := schema.ConfigType(string(kind), typ)
@@ -928,7 +927,7 @@ func walkValue(t reflect.Type, val jsontext.Value, path string) []error {
 	case isObj && t.Kind() == reflect.Map:
 		var errs []error
 		for _, name := range sortedKeys(obj) {
-			errs = append(errs, walkValue(t.Elem(), obj[name], ptr(path, name))...)
+			errs = append(errs, walkValue(t.Elem(), obj[name], AppendPointer(path, name))...)
 		}
 		return errs
 	default:
@@ -957,9 +956,9 @@ func walkStruct(t reflect.Type, obj map[string]jsontext.Value, path string) []er
 		elem, hasElem := obj[name+"[]"]
 		switch {
 		case has && required:
-			errs = append(errs, fmt.Errorf("%s/%s: a default for a field the deployment states (required:\"true\", or a secret reference); remove the key from the document", path, name))
+			errs = append(errs, fmt.Errorf("%s: a default for a field the deployment states (required:\"true\", or a secret reference); remove the key from the document", AppendPointer(path, name)))
 		case has:
-			errs = append(errs, walkValue(f.Type, val, path+"/"+name)...)
+			errs = append(errs, walkValue(f.Type, val, AppendPointer(path, name))...)
 		case required, OptionalField(f), derefType(f.Type) == valueType:
 			// The deployment states it; nothing in the document may. An optional
 			// section — the deployment declares it or leaves it out — and an opaque
@@ -969,10 +968,10 @@ func walkStruct(t reflect.Type, obj map[string]jsontext.Value, path string) []er
 			// and a list with a `name[]` block is classified element by element
 			// there instead of here.
 			if !hasElem && !instanceEnvelope(f.Type) {
-				errs = append(errs, walkValue(f.Type, nil, path+"/"+name)...)
+				errs = append(errs, walkValue(f.Type, nil, AppendPointer(path, name))...)
 			}
 		default:
-			errs = append(errs, fmt.Errorf("%s/%s: neither required:\"true\" nor defaulted; every config field is one of the two — a default goes in the defaults document, a tag on the field", path, name))
+			errs = append(errs, fmt.Errorf("%s: neither required:\"true\" nor defaulted; every config field is one of the two — a default goes in the defaults document, a tag on the field", AppendPointer(path, name)))
 		}
 		if !hasElem {
 			continue
@@ -980,14 +979,14 @@ func walkStruct(t reflect.Type, obj map[string]jsontext.Value, path string) []er
 		matched[name+"[]"] = true
 		ft := derefType(f.Type)
 		if ft.Kind() != reflect.Slice {
-			errs = append(errs, fmt.Errorf("%s/%s[]: %s is not a list; the block fills the elements of one list field", path, name, name))
+			errs = append(errs, fmt.Errorf("%s: %s is not a list; the block fills the elements of one list field", AppendPointer(path, name+"[]"), name))
 			continue
 		}
-		errs = append(errs, walkValue(ft.Elem(), elem, path+"/"+name+"[]")...)
+		errs = append(errs, walkValue(ft.Elem(), elem, AppendPointer(path, name+"[]"))...)
 	}
 	for _, name := range sortedKeys(obj) {
 		if !matched[name] {
-			errs = append(errs, fmt.Errorf("%s/%s: unknown key; the type has no such field", path, name))
+			errs = append(errs, fmt.Errorf("%s: unknown key; the type has no such field", AppendPointer(path, name)))
 		}
 	}
 	return errs
@@ -1019,14 +1018,14 @@ func unionDocs(acc map[string]jsontext.Value, path string, doc jsontext.Value) (
 			continue
 		}
 		prevObj, prevIsObj := ObjectOf(prev)
-		valObj, valIsObj := ObjectOf(val)
+		_, valIsObj := ObjectOf(val)
 		if prevIsObj && valIsObj {
-			merged, inner := unionDocs(prevObj, ptr(path, name), encode(valObj))
+			merged, inner := unionDocs(prevObj, AppendPointer(path, name), val)
 			errs = append(errs, inner...)
 			acc[name] = encode(merged)
 			continue
 		}
-		errs = append(errs, fmt.Errorf("%s/%s: set by two defaults documents; a key has exactly one source", path, name))
+		errs = append(errs, fmt.Errorf("%s: set by two defaults documents; a key has exactly one source", AppendPointer(path, name)))
 	}
 	return acc, errs
 }
@@ -1041,14 +1040,14 @@ func docNulls(raw jsontext.Value, path string) []error {
 	if obj, ok := ObjectOf(raw); ok {
 		var errs []error
 		for _, name := range sortedKeys(obj) {
-			errs = append(errs, docNulls(obj[name], ptr(path, name))...)
+			errs = append(errs, docNulls(obj[name], AppendPointer(path, name))...)
 		}
 		return errs
 	}
 	if arr, ok := arrayOf(raw); ok {
 		var errs []error
 		for i, item := range arr {
-			errs = append(errs, docNulls(item, fmt.Sprintf("%s/%d", path, i))...)
+			errs = append(errs, docNulls(item, AppendPointer(path, strconv.Itoa(i)))...)
 		}
 		return errs
 	}
@@ -1089,7 +1088,7 @@ func setTokensCreate(doc jsontext.Value, tokens []string, val jsontext.Value, po
 			obj[head] = val
 			return encode(obj), nil
 		}
-		child = encode(map[string]jsontext.Value{})
+		child = jsontext.Value("{}")
 	}
 	child, err := setTokensCreate(child, rest, val, pointer)
 	if err != nil {
@@ -1099,10 +1098,17 @@ func setTokensCreate(doc jsontext.Value, tokens []string, val jsontext.Value, po
 	return encode(obj), nil
 }
 
-// ptr appends one reference token to a JSON pointer, escaped the one way RFC
-// 6901 spells it: a factory ID such as source/postgres is a single member name.
-func ptr(path, token string) string {
-	return string(jsontext.Pointer(path).AppendToken(token))
+// Pointer builds an RFC 6901 JSON pointer from reference tokens, escaping each
+// token so a factory ID such as source/postgres stays a single member name.
+func Pointer(tokens ...string) string { return AppendPointer("", tokens...) }
+
+// AppendPointer appends RFC 6901 reference tokens to base, escaping each token.
+func AppendPointer(base string, tokens ...string) string {
+	p := jsontext.Pointer(base)
+	for _, tok := range tokens {
+		p = p.AppendToken(tok)
+	}
+	return string(p)
 }
 
 // instanceEnvelope reports whether one type is the envelope of a plugin

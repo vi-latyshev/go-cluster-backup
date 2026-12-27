@@ -16,6 +16,7 @@ import (
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/configuration/defaults"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/instances"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/processor"
+	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/reporting"
 )
 
 func TestNewRefusesNilRegistryAndLogger(t *testing.T) {
@@ -50,7 +51,7 @@ func TestNewCollectsEveryUnknownInstanceType(t *testing.T) {
 		"/processors/p: unknown processor type",
 		"/discoveries/d: unknown discovery type",
 		"/notifiers/n: unknown notifier type",
-		"/catalogs/catalog: unknown catalog type",
+		"/catalog: unknown catalog type",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("error lacks %q:\n%s", want, msg)
@@ -326,9 +327,14 @@ func TestNewRefusesInvalidReportingSettings(t *testing.T) {
 // TestBuildReporterRefusesACancelledStartup: the reporter is built under the
 // caller's context, and a startup already cancelled never installs one.
 func TestBuildReporterRefusesACancelledStartup(t *testing.T) {
-	e := &Assembly{merged: jsontext.Value(`{"plugins":{"bundles":[],"disabled":[],"config":{"reporting":{` +
-		`"api_host_env":"HOST","api_port_env":"PORT","token_file":"/token","ca_file":"/ca",` +
-		`"request_timeout":"30s","walk_timeout":"30s","namespace_env":"NAMESPACE","pod_env":"POD"}}}}`)}
+	e := &Assembly{cfg: &configuration.Config{
+		Plugins: &configuration.Plugins{
+			Config: map[string]jsontext.Value{
+				reporting.Spec.ID: jsontext.Value(`{"api_host_env":"HOST","api_port_env":"PORT","token_file":"/token","ca_file":"/ca",` +
+					`"request_timeout":"30s","walk_timeout":"30s","namespace_env":"NAMESPACE","pod_env":"POD"}`),
+			},
+		},
+	}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := e.buildReporter(ctx); err == nil || !strings.Contains(err.Error(), "context canceled") {

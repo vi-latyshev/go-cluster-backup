@@ -42,6 +42,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"reflect"
 	"slices"
 	"sort"
@@ -245,30 +246,64 @@ func New(ctx context.Context, cfg Config, deps instances.Deps) (discovery.Discov
 	st.nodeEnv = cfg.NodeEnv
 	st.nodeScope = cfg.NodeScope
 	st.writerNodes = cfg.WriterNodes
-	st.opts = kubeapi.Options{
+	st.lazy = kubeapi.NewLazy(kubeapi.Options{
 		HostEnv:   cfg.APIHostEnv,
 		PortEnv:   cfg.APIPortEnv,
 		TokenFile: cfg.TokenFile,
 		CAFile:    cfg.CAFile,
 		Timeout:   cfg.RequestTimeout.Std(),
-	}
+	})
 	st.log = log.With("kind", "discovery", "type", "kubernetes_labels", "instance", deps.Instance)
-	return &Discoverer{state: st}, nil
+	return &Discoverer{state: st, sem: make(chan struct{}, 1)}, nil
 }
 
 type Discoverer struct {
 	state *state
+	sem   chan struct{}
 }
 
-// Check resolves every rule against the live cluster, so a discovery-LEVEL
-// problem stops the run at preflight: an unreachable or unauthenticating API, a
-// list call the server refuses, fewer matches than a rule's min_matches (a rule
-// that matches nothing is not an error when its min_matches is 0). A problem
-// with one object's own source never fails this check — it travels as a
-// Found.Problem (render states when it is worth retrying), because a run skips
-// a discovery whose Check failed and one broken object must not cost the rest.
+func (d *Discoverer) acquire(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case d.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (d *Discoverer) release() { <-d.sem }
+
+// Close removes the per-instance secret subdirectory (if any) and closes the
+// lazily constructed API client. It is idempotent and safe to call even when
+// Check or Discover never ran.
+func (d *Discoverer) Close() error {
+	d.state.secretSubdirMu.Lock()
+	sub := d.state.secretSubdir
+	d.state.secretSubdir = ""
+	d.state.secretSubdirMu.Unlock()
+	err := d.state.lazy.Close()
+	if sub != "" {
+		err = errors.Join(err, os.RemoveAll(sub))
+	}
+	return err
+}
+
+// Check resolves every rule's listing against the live cluster without
+// rendering templates, reading Secrets/ConfigMaps, listing PVs, or writing
+// secret files. A discovery-level problem stops the run at preflight: an
+// unreachable or unauthenticating API, a list call the server refuses, or fewer
+// matches than a rule's min_matches.
 func (d *Discoverer) Check(ctx context.Context) error {
-	_, err := d.collect(ctx)
+	if err := d.acquire(ctx); err != nil {
+		return err
+	}
+	defer d.release()
+	d.state.run = &collectRun{ctx: ctx}
+	defer func() { d.state.run = nil }()
+	_, _, _, err := d.prepareCollect(ctx)
 	return err
 }
 
@@ -279,6 +314,10 @@ func (d *Discoverer) Check(ctx context.Context) error {
 // one broken workload costs one artifact, not the night. A cancelled context is
 // an error, never an empty result.
 func (d *Discoverer) Discover(ctx context.Context) ([]discovery.Found, error) {
+	if err := d.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer d.release()
 	return d.collect(ctx)
 }
 
@@ -329,6 +368,52 @@ func (c *Config) ruleSources() []configuration.RuleSource {
 	return out
 }
 
+// prepareCollect executes the discovery-level API work shared by Check and
+// Discover: client resolution, node proof under node_scope, every rule's list
+// query and min_matches check, and listing every pod for marker accounting.
+func (d *Discoverer) prepareCollect(ctx context.Context) (*collectRun, [][]object, []object, error) {
+	st := d.state
+	run := st.run
+	client, err := st.clientFor()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	run.client = client
+	// A node-scoped discovery proves its own node before it lists anything: an
+	// unreadable node or an undeclared writer is the whole discovery's refusal,
+	// never a per-object accident.
+	if err := d.bindNode(ctx); err != nil {
+		return nil, nil, nil, err
+	}
+
+	rules := st.rules
+	listings := make([][]object, len(rules))
+	for i := range rules {
+		objects, err := d.objects(ctx, client, rules[i].rule)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("rule %q: %w", rules[i].rule.Name, err)
+		}
+		if len(objects) < rules[i].rule.MinMatches {
+			// The API answered: the count is a fact, not a fault. Retrying
+			// the same query returns the same answer, so this is permanent —
+			// and it stays distinguishable from a transient API failure,
+			// which surfaces as the error above this check, never as this
+			// message. Objects that matched but carry a Problem count here:
+			// the count is about what the cluster labels, and a broken member
+			// still proves the label exists.
+			return nil, nil, nil, pluginerrors.Permanent(fmt.Errorf("rule %q: %s with selector %q matched %d objects, want at least %d",
+				rules[i].rule.Name, rules[i].rule.Resource, rules[i].rule.Selector, len(objects), rules[i].rule.MinMatches))
+		}
+		listings[i] = objects
+	}
+
+	allPods, err := d.listAllPods(ctx, client)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return run, listings, allPods, nil
+}
+
 // collect finds every source in the order the contract promises — rules in
 // config order, objects by namespace and name within a rule — and decides about
 // every claim exactly once.
@@ -342,45 +427,15 @@ func (c *Config) ruleSources() []configuration.RuleSource {
 // rules classify what is left: the marker, a lost binding, a pod's verdict, the
 // undeclared accounting, or the render the rule declares.
 func (d *Discoverer) collect(ctx context.Context) ([]discovery.Found, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	st := d.state
-	if err := st.clientFor(); err != nil {
-		return nil, err
-	}
-	client := st.client
-	st.ctx = ctx
-	st.forgetVolumes()
-	st.forgetNode()
-	// A node-scoped discovery proves its own node before it lists anything: an
-	// unreadable node or an undeclared writer is the whole discovery's refusal,
-	// never a per-object accident.
-	if err := d.bindNode(ctx); err != nil {
+	st.run = &collectRun{ctx: ctx}
+	defer func() { st.run = nil }()
+	run, listings, allPods, err := d.prepareCollect(ctx)
+	if err != nil {
 		return nil, err
 	}
 
 	rules := st.rules
-	listings := make([][]object, len(rules))
-	for i := range rules {
-		objects, err := d.objects(ctx, client, rules[i].rule)
-		if err != nil {
-			return nil, fmt.Errorf("rule %q: %w", rules[i].rule.Name, err)
-		}
-		if len(objects) < rules[i].rule.MinMatches {
-			// The API answered: the count is a fact, not a fault. Retrying
-			// the same query returns the same answer, so this is permanent —
-			// and it stays distinguishable from a transient API failure,
-			// which surfaces as the error above this check, never as this
-			// message. Objects that matched but carry a Problem count here:
-			// the count is about what the cluster labels, and a broken member
-			// still proves the label exists.
-			return nil, pluginerrors.Permanent(fmt.Errorf("rule %q: %s with selector %q matched %d objects, want at least %d",
-				rules[i].rule.Name, rules[i].rule.Resource, rules[i].rule.Selector, len(objects), rules[i].rule.MinMatches))
-		}
-		listings[i] = objects
-	}
-
 	byRule := make([][]discovery.Found, len(rules))
 	acct := &accounting{
 		marks:      map[string]claimMark{},
@@ -413,9 +468,7 @@ func (d *Discoverer) collect(ctx context.Context) ([]discovery.Found, error) {
 	// volumes it mounts out of the run. The accounting of claims always runs —
 	// every claim of the cluster is covered, declared, excluded or reported — so
 	// this pass always runs with it.
-	if err := d.markMarkedPods(ctx, client, acct); err != nil {
-		return nil, err
-	}
+	d.markMarkedPods(allPods, acct)
 
 	// The books the claim rules share: a claim a rule rendered is reported once,
 	// and the accounting rule — last of every rule of both lists — reports only
@@ -423,7 +476,7 @@ func (d *Discoverer) collect(ctx context.Context) ([]discovery.Found, error) {
 	acct.book = claimBook{renderedBy: map[string]string{}, reported: map[string]bool{}}
 	// The claim verdicts read the node evidence the pod pass collected; a render
 	// that asks volumePath sees the same books.
-	st.acct = acct
+	run.acct = acct
 	for i := range rules {
 		pr := &rules[i]
 		if pr.rule.Resource != "persistentvolumeclaims" {
@@ -554,13 +607,17 @@ type claimBook struct {
 // claim nobody declared is best explained by the pod that mounts it — including
 // a pod in a phase no rule asks for, and one no rule matches at all. The listing
 // is paged like every other, and a rule's own listing still filters server-side.
-func (d *Discoverer) markMarkedPods(ctx context.Context, client *kubeapi.Client, acct *accounting) error {
-	marker := d.state.exclude
+func (d *Discoverer) listAllPods(ctx context.Context, client *kubeapi.Client) ([]object, error) {
 	pods, err := client.ListPods(ctx, kubeapi.ListRequest{PageSize: d.state.pageSize})
 	if err != nil {
-		return fmt.Errorf("listing pods: %w", err)
+		return nil, fmt.Errorf("listing pods: %w", err)
 	}
-	for _, o := range podObjects(pods) {
+	return podObjects(pods), nil
+}
+
+func (d *Discoverer) markMarkedPods(pods []object, acct *accounting) {
+	marker := d.state.exclude
+	for _, o := range pods {
 		acct.rememberMounts(o)
 		if !marker.matches(o.labels) {
 			continue
@@ -571,7 +628,6 @@ func (d *Discoverer) markMarkedPods(ctx context.Context, client *kubeapi.Client,
 			acct.mark(o.namespace+"/"+claim, mark)
 		}
 	}
-	return nil
 }
 
 // claimFound decides one claim's fate for one rule. The verdicts are exclusive,
@@ -812,8 +868,8 @@ func sortObjects(objects []object) []object {
 // while its budget lasts; when the budget is spent this Found stands with its
 // Problem like any other.
 func (r *preparedRule) render(st *state, o object) discovery.Found {
-	st.object = &o
-	defer func() { st.object = nil }()
+	st.run.object = &o
+	defer func() { st.run.object = nil }()
 	f, envelopeErrs := r.envelope(st, o)
 	f.Type = r.rule.Source.Type
 	var problems []string
@@ -868,9 +924,9 @@ func (r *preparedRule) envelope(st *state, o object) (discovery.Found, []error) 
 	// Bind the object for the templates and restore what was bound before: a
 	// render binds it for the rest of the object's work, a problem or an
 	// exclusion needs it only for the envelope.
-	previous := st.object
-	st.object = &o
-	defer func() { st.object = previous }()
+	previous := st.run.object
+	st.run.object = &o
+	defer func() { st.run.object = previous }()
 	data := o.data()
 	var errs []error
 	if group, err := r.rule.Artifact.Group.Render(data); err != nil {
@@ -936,7 +992,7 @@ func (d *Discoverer) podFound(pr *preparedRule, o object) discovery.Found {
 		return pr.excludedFound(st, o, model.ExclusionIgnored, pr.wouldRenderGroup(st, o), st.exclude.reason())
 	}
 	if st.nodeScope {
-		own := st.node.info.name
+		own := st.run.node.info.name
 		switch {
 		case o.nodeName == "":
 			return pr.problemFound(st, o, pluginerrors.Permanent(fmt.Errorf("%s is not scheduled on a node, so node_scope cannot prove whose data it is; this writer backs up only objects on node %q", o.id(), own)))

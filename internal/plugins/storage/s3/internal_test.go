@@ -21,7 +21,9 @@ import (
 
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/configuration"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/errors"
+	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/instances"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/model"
+	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/storage"
 )
 
 // apiErr is a scripted smithy API error: the code and the HTTP status the
@@ -245,6 +247,41 @@ func secretFile(t *testing.T, value string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestStorageCloseIsIdempotent(t *testing.T) {
+	raw, err := newStorage(context.Background(), Config{
+		Endpoint:        "https://s3.example.com",
+		Region:          "ru-central-1",
+		Bucket:          "b",
+		Prefix:          "root",
+		AccessKeyID:     configuration.Secret{File: secretFile(t, "tenant:key-id")},
+		SecretAccessKey: configuration.Secret{File: secretFile(t, "secret-key")},
+		Addressing:      AddressingPath,
+		StorageClass:    "STANDARD",
+		RequestChecksum: ChecksumWhenRequired,
+		PartBytes:       model.ByteSize(minPartBytes),
+		MaxRequestBytes: 1 << 30,
+		MaxObjectBytes:  1 << 40,
+		RequestTimeout:  model.Duration(time.Second),
+	}, instances.Deps{}, storage.BuildInput{CallParallelism: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := raw.(*Storage)
+	if _, ok := s.http.(interface{ CloseIdleConnections() }); !ok {
+		t.Fatalf("built Storage.http (%T) does not implement CloseIdleConnections()", s.http)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	var zero Storage
+	if err := zero.Close(); err != nil {
+		t.Fatalf("zero Storage Close: %v", err)
+	}
 }
 
 func TestGetRejectsABodyShorterThanItsDeclaredLength(t *testing.T) {

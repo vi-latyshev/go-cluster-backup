@@ -109,6 +109,7 @@ func TestByteSizeRefusesDigitsPastInt64(t *testing.T) {
 
 func TestByteSizeStringIsExact(t *testing.T) {
 	cases := map[ByteSize]string{
+		0:          "0 B",
 		67108864:   "64MiB",
 		5368709120: "5GiB",
 		900000:     "900000 B", // 900 KB decimal does not divide by 1024

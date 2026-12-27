@@ -109,7 +109,13 @@ func open(cfg Config, log *slog.Logger, parallelism int) (*Storage, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Storage{cfg: cfg, root: root, http: &http.Client{}, log: log, parallelism: parallelism}, nil
+	return &Storage{
+		cfg:         cfg,
+		root:        root,
+		http:        &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()},
+		log:         log,
+		parallelism: parallelism,
+	}, nil
 }
 
 type Storage struct {
@@ -118,6 +124,14 @@ type Storage struct {
 	http        *http.Client
 	log         *slog.Logger
 	parallelism int
+}
+
+// Close releases idle connections owned by this storage's HTTP client.
+func (s *Storage) Close() error {
+	if s.http != nil {
+		s.http.CloseIdleConnections()
+	}
+	return nil
 }
 
 // WritesAsynchronously declares the capability Put's accepted-upload path
@@ -854,7 +868,7 @@ func classifyAPI(resp apiResponse, what string) error {
 		// answers a retry of this run cannot change.
 		return pluginerrors.Permanent(err)
 	case resp.status == http.StatusTooManyRequests || resp.status >= 500:
-		if d := retryAfterHint(resp.header); d > 0 {
+		if d := pluginerrors.ParseRetryAfter(resp.header.Get("Retry-After")); d > 0 {
 			return pluginerrors.RetryAfter(err, d)
 		}
 		return pluginerrors.Transient(err)
@@ -878,22 +892,6 @@ func transportError(ctx context.Context, err error, what string) error {
 		err = uerr.Err
 	}
 	return pluginerrors.Transient(fmt.Errorf("%s: %w", what, err))
-}
-
-func retryAfterHint(h http.Header) time.Duration {
-	v := h.Get("Retry-After")
-	if v == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if t, err := http.ParseTime(v); err == nil {
-		if d := time.Until(t); d > 0 {
-			return d
-		}
-	}
-	return 0
 }
 
 // apiMessage pulls the service's own words out of an error body.

@@ -187,7 +187,9 @@ func TestMainRunsADiagnosticRoleDespiteProblems(t *testing.T) {
 				Default:    true,
 				Diagnostic: true,
 				Run: func(_ context.Context, session loader.Session) int {
-					seen = len(loader.Health(session.Registry)) > 0
+					seen = len(loader.Health(session.Registry, session.Selection)) > 0 &&
+						len(session.Selection.Problems()) > 0 &&
+						session.Selection.Active("core")
 					return 0
 				},
 				Disabled: func(loader.Session) int { return 2 },
@@ -204,7 +206,7 @@ func TestMainRunsADiagnosticRoleDespiteProblems(t *testing.T) {
 func TestMainRefusesAnUnreadableSelection(t *testing.T) {
 	register := func(r *loader.Registry) error {
 		addPlugin(t, r, loader.Spec{ID: "config"}, func(r *loader.Registry) error {
-			return loader.Provide[loader.Selector](r, loader.Selection, brokenSelector{})
+			return loader.Provide[loader.Selector](r, loader.SelectorService, brokenSelector{})
 		})
 		addHostRole(t, r)
 		return nil

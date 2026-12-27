@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/vi-latyshev/go-cluster-backup/internal/loader"
 	pluginerrors "github.com/vi-latyshev/go-cluster-backup/internal/plugins/errors"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/instances"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/model"
@@ -147,6 +148,17 @@ type Destination struct {
 func Build(ctx context.Context, r *instances.Registry, typ string, cfg jsontext.Value,
 	in storage.BuildInput, d instances.Deps) (Destination, error) {
 	s, err := storage.Build(ctx, r, typ, cfg, in, d)
+	if err != nil {
+		return Destination{}, err
+	}
+	return Destination{name: d.Instance, raw: raw.Raw{Storage: s}, log: d.Log}, nil
+}
+
+// BuildActive constructs one destination only when the factory's plugin is
+// active in sel, keeping the instance behind the raw boundary.
+func BuildActive(ctx context.Context, sel loader.Selection, r *instances.Registry, typ string, cfg jsontext.Value,
+	in storage.BuildInput, d instances.Deps) (Destination, error) {
+	s, err := storage.BuildActive(ctx, sel, r, typ, cfg, in, d)
 	if err != nil {
 		return Destination{}, err
 	}

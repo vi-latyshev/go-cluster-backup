@@ -10,6 +10,8 @@ package webhook
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -17,9 +19,13 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	json "encoding/json/v2"
@@ -49,7 +55,8 @@ const (
 // deployment states once; the messages and the body are what it writes itself, in the
 // shape of its own receiver.
 type Config struct {
-	URL string `json:"url" required:"true" doc:"endpoint every delivered event is posted to, e.g. https://notify.example.com/backup"`
+	URL    string `json:"url" required:"true" doc:"endpoint every delivered event is posted to, e.g. https://notify.example.com/backup"`
+	CAFile string `json:"ca_file" doc:"optional absolute path to a PEM CA bundle for verifying the receiver TLS certificate; empty uses the system root pool"`
 	// EndpointTemplates makes URL and every header value an endpoint template:
 	// one function, secret PATH, reads an absolute-path mounted secret file
 	// where the value is rendered. It is opt-in because unconditional templating
@@ -174,13 +181,22 @@ func (c Config) Validate() error {
 			}
 		}
 	}
-	if err := c.Payload.Check(reflect.TypeFor[payloadData]()); err != nil {
-		errs = append(errs, fmt.Errorf("payload: %w", err))
+	if c.CAFile != "" && !filepath.IsAbs(c.CAFile) {
+		errs = append(errs, fmt.Errorf("ca_file %q must be absolute", c.CAFile))
 	}
-	if c.BodyFormat == formatYAML || c.BodyFormat == formatText {
-		for _, s := range samples() {
-			if _, err := c.bodyJudged(sampleMessage(), cleanEvent(s.ev)); err != nil {
-				errs = append(errs, fmt.Errorf("payload: rendered against %s: %w", s.name, err))
+	if c.Method == http.MethodGet {
+		if strings.TrimSpace(c.Payload.Text()) != "" {
+			errs = append(errs, errors.New(`method GET carries no request body; set payload to ""`))
+		}
+	} else {
+		if err := c.Payload.Check(reflect.TypeFor[payloadData]()); err != nil {
+			errs = append(errs, fmt.Errorf("payload: %w", err))
+		}
+		if c.BodyFormat == formatYAML || c.BodyFormat == formatText {
+			for _, s := range samples() {
+				if _, err := c.bodyJudged(sampleMessage(), cleanEvent(s.ev)); err != nil {
+					errs = append(errs, fmt.Errorf("payload: rendered against %s: %w", s.name, err))
+				}
 			}
 		}
 	}
@@ -253,8 +269,66 @@ type Notifier struct {
 	accepted map[int]bool
 	events   map[string]*eventMessage
 	endpoint *endpoint
+	mu       sync.Mutex
 	client   *http.Client
 	log      *slog.Logger
+}
+
+// httpClient lazily constructs an isolated HTTP client so construction stays
+// IO-free and a ca_file is read only when Check or Notify runs.
+func (n *Notifier) httpClient() (*http.Client, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.client != nil {
+		return n.client, nil
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if n.cfg.CAFile != "" {
+		pem, err := os.ReadFile(n.cfg.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("read ca_file %s: %w", n.cfg.CAFile, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("ca_file %s holds no certificate", n.cfg.CAFile)
+		}
+		tr.TLSClientConfig = &tls.Config{
+			RootCAs:    pool,
+			MinVersion: tls.VersionTLS12,
+		}
+	}
+	n.client = &http.Client{
+		Transport: tr,
+		Timeout:   n.cfg.Timeout.Std(),
+		// A receiver answering 3xx is a misconfigured endpoint: the body is not
+		// re-posted to wherever a Location header points. ErrUseLastResponse
+		// hands the 3xx back as an ordinary response so status classification runs.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return n.client, nil
+}
+
+// classifyTransportError maps a transport failure to a safe phrase without
+// echoing net/http's text, URL, or hostname, which may carry credentials.
+func classifyTransportError(event string, err error) error {
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return pluginerrors.Permanent(fmt.Errorf("posting %s: TLS certificate verification failed", event))
+	}
+	var nerr net.Error
+	if errors.As(err, &nerr) && nerr.Timeout() {
+		return pluginerrors.Transient(fmt.Errorf("posting %s: timed out", event))
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return pluginerrors.Transient(fmt.Errorf("posting %s: DNS lookup failed", event))
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return pluginerrors.Transient(fmt.Errorf("posting %s: connection refused", event))
+	}
+	return pluginerrors.Transient(fmt.Errorf("posting %s: the receiver did not answer", event))
 }
 
 // AttemptTimeout is the notifier's one-attempt bound: the configured timeout
@@ -277,6 +351,11 @@ var _ instances.Checker = (*Notifier)(nil)
 func (n *Notifier) Check(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if n.cfg.CAFile != "" {
+		if _, err := n.httpClient(); err != nil {
+			return pluginerrors.Permanent(err)
+		}
 	}
 	if n.endpoint == nil {
 		return nil
@@ -307,8 +386,11 @@ func (n *Notifier) endpointFields() (string, map[string]string, error) {
 
 // Close releases idle connections. It is idempotent and safe after a failed New.
 func (n *Notifier) Close() error {
-	if n.client != nil {
-		n.client.CloseIdleConnections()
+	n.mu.Lock()
+	c := n.client
+	n.mu.Unlock()
+	if c != nil {
+		c.CloseIdleConnections()
 	}
 	return nil
 }
@@ -335,20 +417,30 @@ func (n *Notifier) Notify(ctx context.Context, ev model.Event) error {
 	if err != nil {
 		return pluginerrors.Permanent(fmt.Errorf("events/%s: %w", ev.Name, err))
 	}
+	client, err := n.httpClient()
+	if err != nil {
+		return pluginerrors.Permanent(fmt.Errorf("events/%s: %w", ev.Name, err))
+	}
 	// ONE cleaned copy, passed to both templates. Cleaning inside render alone
 	// left the payload's `.Event` unclean, so a payload that serializes the
 	// event — `event: {{ json .Event }}` — carried a byte the body's YAML
 	// document cannot hold and the whole notification failed permanently.
 	ev = cleanEvent(ev)
-	msg, err := event.render(ev)
-	if err != nil {
-		return pluginerrors.Permanent(err)
+	var reqBody io.Reader = http.NoBody
+	var hasBody bool
+	if n.cfg.Method != http.MethodGet {
+		msg, err := event.render(ev)
+		if err != nil {
+			return pluginerrors.Permanent(err)
+		}
+		body, err := n.cfg.body(msg, ev)
+		if err != nil {
+			return pluginerrors.Permanent(fmt.Errorf("events/%s: %w", ev.Name, err))
+		}
+		reqBody = bytes.NewReader(body)
+		hasBody = true
 	}
-	body, err := n.cfg.body(msg, ev)
-	if err != nil {
-		return pluginerrors.Permanent(fmt.Errorf("events/%s: %w", ev.Name, err))
-	}
-	req, err := http.NewRequestWithContext(ctx, n.cfg.Method, epURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, n.cfg.Method, epURL, reqBody)
 	if err != nil {
 		// The cause is net/http's own text, and its *url.Error spells out the
 		// endpoint — a credential in the path or query for the receivers this
@@ -359,19 +451,15 @@ func (n *Notifier) Notify(ctx context.Context, ev model.Event) error {
 	for name, value := range headers {
 		req.Header.Set(name, value)
 	}
-	resp, err := n.client.Do(req)
+	if hasBody && n.cfg.BodyFormat == formatYAML && req.Header.Get("Content-Type") == "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		// A transport error's text is net/http's and may quote the request URL,
-		// which is a credential here. Stage, event and class, never a cause —
-		// a timeout is the one word errors.As can name without it.
-		var nerr net.Error
-		if errors.As(err, &nerr) && nerr.Timeout() {
-			return pluginerrors.Transient(fmt.Errorf("posting %s: timed out", ev.Name))
-		}
-		return pluginerrors.Transient(fmt.Errorf("posting %s: the receiver did not answer", ev.Name))
+		return classifyTransportError(ev.Name, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, n.cfg.MaxResponseBytes.Int64())); err != nil {
@@ -385,6 +473,9 @@ func (n *Notifier) Notify(ctx context.Context, ev model.Event) error {
 	}
 	err = fmt.Errorf("posted %s: HTTP %d", ev.Name, resp.StatusCode)
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		if d := pluginerrors.ParseRetryAfter(resp.Header.Get("Retry-After")); d > 0 {
+			return pluginerrors.RetryAfter(err, d)
+		}
 		return pluginerrors.Transient(err)
 	}
 	return pluginerrors.Permanent(err)

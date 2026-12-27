@@ -2,11 +2,13 @@ package configuration
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"text/template"
 
@@ -57,8 +59,9 @@ func Decode(raw jsontext.Value, cfg any) error {
 		t = t.Elem()
 	}
 	var errs []error
-	errs = append(errs, missing(t, raw, "")...)
-	errs = append(errs, nulls(t, raw, "")...)
+	missErrs, nullErrs := walkPresence(t, raw, "")
+	errs = append(errs, missErrs...)
+	errs = append(errs, nullErrs...)
 	err := json.Unmarshal(raw, cfg, json.RejectUnknownMembers(true))
 	if err != nil {
 		errs = append(errs, err)
@@ -119,30 +122,34 @@ func funcsFor(cfg any) (template.FuncMap, error) {
 		return funcs, nil
 	}
 	var errs []error
-	for name, fn := range tf.TemplateFuncs() {
+	extra := tf.TemplateFuncs()
+	for _, name := range sortedKeys(extra) {
 		if _, dup := funcs[name]; dup {
 			errs = append(errs, fmt.Errorf("template function %q already exists in the core set", name))
 			continue
 		}
-		funcs[name] = fn
+		funcs[name] = extra[name]
 	}
 	return funcs, errors.Join(errs...)
 }
 
-// missing reports every struct field absent from the JSON value, recursively, with
-// its path. Opaque byte fields (jsontext.Value) parse as leaves; a field tagged
-// optional:"true" is skipped when absent.
-func missing(t reflect.Type, raw jsontext.Value, path string) []error {
+// walkPresence reports every missing required struct field and every JSON null
+// the config carries, recursively, with its RFC 6901 pointer. Checking null
+// first avoids cascading missing-field errors under a null container. Opaque
+// byte fields (jsontext.Value) are leaves here; CheckNulls walks opaque configs.
+func walkPresence(t reflect.Type, raw jsontext.Value, path string) (missErrs, nullErrs []error) {
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
+	}
+	if IsNull(raw) {
+		return nil, []error{nullError(path)}
 	}
 	switch t.Kind() {
 	case reflect.Struct:
 		var obj map[string]jsontext.Value
 		if err := json.Unmarshal(raw, &obj); err != nil {
-			return nil // wrong shape: the strict decode reports it
+			return nil, nil // wrong shape: the strict decode reports it
 		}
-		var errs []error
 		for i := range t.NumField() {
 			f := t.Field(i)
 			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
@@ -151,115 +158,49 @@ func missing(t reflect.Type, raw jsontext.Value, path string) []error {
 			}
 			val, ok := obj[name]
 			if !ok {
-				if f.Tag.Get(optionalTag) != "" {
+				if OptionalField(f) {
 					continue
 				}
-				errs = append(errs, fmt.Errorf("missing field %s/%s", path, name))
+				missErrs = append(missErrs, fmt.Errorf("missing field %s", AppendPointer(path, name)))
 				continue
 			}
-			errs = append(errs, missing(f.Type, val, path+"/"+name)...)
+			m, n := walkPresence(f.Type, val, AppendPointer(path, name))
+			missErrs = append(missErrs, m...)
+			nullErrs = append(nullErrs, n...)
 		}
-		return errs
+		return missErrs, nullErrs
 	case reflect.Slice:
+		if t.Elem().Kind() == reflect.Uint8 {
+			return nil, nil // raw bytes
+		}
 		var items []jsontext.Value
 		if err := json.Unmarshal(raw, &items); err != nil {
-			return nil
+			return nil, nil
 		}
-		var errs []error
 		for i, item := range items {
-			errs = append(errs, missing(t.Elem(), item, fmt.Sprintf("%s/%d", path, i))...)
+			m, n := walkPresence(t.Elem(), item, AppendPointer(path, strconv.Itoa(i)))
+			missErrs = append(missErrs, m...)
+			nullErrs = append(nullErrs, n...)
 		}
-		return errs
+		return missErrs, nullErrs
 	case reflect.Map:
-		if t.Elem().Kind() == reflect.Uint8 || t.Elem().Kind() != reflect.Struct {
-			return nil // opaque bytes or a scalar value: nothing to require
-		}
 		var obj map[string]jsontext.Value
 		if err := json.Unmarshal(raw, &obj); err != nil {
-			return nil
+			return nil, nil
 		}
-		keys := make([]string, 0, len(obj))
-		for k := range obj {
-			keys = append(keys, k)
+		for _, k := range sortedKeys(obj) {
+			m, n := walkPresence(t.Elem(), obj[k], AppendPointer(path, k))
+			missErrs = append(missErrs, m...)
+			nullErrs = append(nullErrs, n...)
 		}
-		sort.Strings(keys)
-		var errs []error
-		for _, k := range keys {
-			errs = append(errs, missing(t.Elem(), obj[k], path+"/"+k)...)
-		}
-		return errs
+		return missErrs, nullErrs
 	}
-	return nil
+	return nil, nil
 }
 
 // nullError is the one wording a null is reported with, wherever it is found.
 func nullError(path string) error {
 	return fmt.Errorf("%s is null; a member that is present carries a value, and a section that is out is written by removing it", path)
-}
-
-// nulls reports every JSON null the config carries, with its pointer — a struct
-// field, a map value of any element type, a list element. A member that is
-// present carries a value, and null is not one: an optional section is taken
-// out by removing it, and everywhere else null would silently mean "the zero
-// value" to the decoder's own rules, which is how a YAML file reading
-//
-//	exclude_databases:
-//
-// reaches a plugin as an empty list where a default belongs. Opaque byte fields
-// are leaves here as they are in missing: what a plugin's own config carries is
-// the plugin's to decode, and an opaque config is walked by CheckNulls.
-func nulls(t reflect.Type, raw jsontext.Value, path string) []error {
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	if IsNull(raw) {
-		return []error{nullError(path)}
-	}
-	switch t.Kind() {
-	case reflect.Struct:
-		var obj map[string]jsontext.Value
-		if err := json.Unmarshal(raw, &obj); err != nil {
-			return nil // wrong shape: the strict decode reports it
-		}
-		var errs []error
-		for i := range t.NumField() {
-			f := t.Field(i)
-			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
-			if !f.IsExported() || name == "" || name == "-" {
-				continue
-			}
-			val, ok := obj[name]
-			if !ok {
-				continue
-			}
-			errs = append(errs, nulls(f.Type, val, path+"/"+name)...)
-		}
-		return errs
-	case reflect.Slice:
-		if t.Elem().Kind() == reflect.Uint8 {
-			return nil // raw bytes
-		}
-		var items []jsontext.Value
-		if err := json.Unmarshal(raw, &items); err != nil {
-			return nil
-		}
-		var errs []error
-		for i, item := range items {
-			errs = append(errs, nulls(t.Elem(), item, fmt.Sprintf("%s/%d", path, i))...)
-		}
-		return errs
-	case reflect.Map:
-		var obj map[string]jsontext.Value
-		if err := json.Unmarshal(raw, &obj); err != nil {
-			return nil
-		}
-		var errs []error
-		for _, k := range sortedKeys(obj) {
-			errs = append(errs, nulls(t.Elem(), obj[k], path+"/"+k)...)
-		}
-		return errs
-	}
-	return nil
 }
 
 // ObjectOf reads one raw JSON value as an object: what a defaults block is,
@@ -309,22 +250,26 @@ func parseTemplates(v reflect.Value, funcs template.FuncMap, path string) []erro
 			if name == "" || name == "-" {
 				name = f.Name
 			}
-			errs = append(errs, parseTemplates(v.Field(i), funcs, path+"/"+name)...)
+			errs = append(errs, parseTemplates(v.Field(i), funcs, AppendPointer(path, name))...)
 		}
 		return errs
 	case reflect.Slice, reflect.Array:
 		var errs []error
 		for i := range v.Len() {
-			errs = append(errs, parseTemplates(v.Index(i), funcs, fmt.Sprintf("%s/%d", path, i))...)
+			errs = append(errs, parseTemplates(v.Index(i), funcs, AppendPointer(path, strconv.Itoa(i)))...)
 		}
 		return errs
 	case reflect.Map:
 		var errs []error
-		for _, k := range v.MapKeys() {
+		keys := v.MapKeys()
+		slices.SortFunc(keys, func(a, b reflect.Value) int {
+			return cmp.Compare(fmt.Sprint(a.Interface()), fmt.Sprint(b.Interface()))
+		})
+		for _, k := range keys {
 			// map values are not addressable: finalize a copy and store it back.
 			nv := reflect.New(v.Type().Elem()).Elem()
 			nv.Set(v.MapIndex(k))
-			es := parseTemplates(nv, funcs, path+"/"+fmt.Sprint(k.Interface()))
+			es := parseTemplates(nv, funcs, AppendPointer(path, fmt.Sprint(k.Interface())))
 			errs = append(errs, es...)
 			if len(es) == 0 {
 				v.SetMapIndex(k, nv)

@@ -271,7 +271,7 @@ run:
   holder_pod_env: ""
   holder_uid_env: ""
   writer_identity: ""
-  retry: {attempts: 4, initial_delay: 5s, max_delay: 40s, jitter: 0.2}
+  retry: {attempts: 4, initial_delay: 5s, max_delay: 40s, jitter: 0.2, max_retry_after: 2m}
 layout:
   run_prefix: "runs/{{ .Run.ID }}"
   artifact_key: "{{ .Artifact.Group }}/{{ .Artifact.Name }}{{ .Artifact.Ext }}"
@@ -544,7 +544,7 @@ func TestRestoreApplyNullIsRefused(t *testing.T) {
 		"spool_dir": t.TempDir(), "spool_reserve_bytes": 0,
 		"storage_order":      []any{"primary"},
 		"unclassified_error": "transient",
-		"retry":              map[string]any{"attempts": 1, "initial_delay": "1ms", "max_delay": "1ms", "jitter": 0},
+		"retry":              map[string]any{"attempts": 1, "initial_delay": "1ms", "max_delay": "1ms", "jitter": 0, "max_retry_after": "2m"},
 		"apply":              map[string]any{"postgres": nil},
 	}
 	raw, err := assembly.JSONMarshal(cfg)

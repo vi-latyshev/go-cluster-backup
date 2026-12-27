@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"text/template"
 
 	"encoding/json/jsontext"
 
@@ -184,5 +185,99 @@ func TestIsNullReadsWhitespace(t *testing.T) {
 		if configuration.IsNull(jsontext.Value(raw)) {
 			t.Errorf("%q is read as a null", raw)
 		}
+	}
+}
+
+type tmplMapConfig struct {
+	Templates map[string]configuration.Template `json:"templates"`
+}
+
+// TestDecodeTemplateMapErrorsAreSortedAndEscaped: broken templates in a map
+// are reported in sorted key order with RFC 6901 escaped pointers.
+func TestDecodeTemplateMapErrorsAreSortedAndEscaped(t *testing.T) {
+	var cfg tmplMapConfig
+	raw := jsontext.Value(`{"templates":{"z/1":"{{","a~1":"{{","m/2":"{{"}}`)
+	err := configuration.Decode(raw, &cfg)
+	if err == nil {
+		t.Fatal("Decode accepted broken templates in map")
+	}
+	msg := err.Error()
+	a := strings.Index(msg, "/templates/a~01")
+	m := strings.Index(msg, "/templates/m~12")
+	z := strings.Index(msg, "/templates/z~11")
+	if a < 0 || m < 0 || z < 0 {
+		t.Fatalf("Decode error missing escaped pointers:\n%s", msg)
+	}
+	if a >= m || m >= z {
+		t.Fatalf("Decode map template errors out of order:\n%s", msg)
+	}
+}
+
+type dupFuncsConfig struct {
+	Body configuration.Template `json:"body"`
+}
+
+func (dupFuncsConfig) TemplateFuncs() template.FuncMap {
+	return template.FuncMap{
+		"pick":  func() string { return "" },
+		"bytes": func() string { return "" },
+		"json":  func() string { return "" },
+	}
+}
+
+// TestDecodeTemplateFuncCollisionsAreSorted: colliding TemplateFuncs entries
+// are reported in sorted name order.
+func TestDecodeTemplateFuncCollisionsAreSorted(t *testing.T) {
+	var cfg dupFuncsConfig
+	err := configuration.Decode(jsontext.Value(`{"body":"ok"}`), &cfg)
+	if err == nil {
+		t.Fatal("Decode accepted colliding TemplateFuncs entries")
+	}
+	msg := err.Error()
+	b := strings.Index(msg, `"bytes"`)
+	j := strings.Index(msg, `"json"`)
+	p := strings.Index(msg, `"pick"`)
+	if b < 0 || j < 0 || p < 0 {
+		t.Fatalf("Decode error missing colliding function names:\n%s", msg)
+	}
+	if b >= j || j >= p {
+		t.Fatalf("Decode colliding function errors out of order:\n%s", msg)
+	}
+}
+
+// TestDecodeStorageRetentionMissingFields: StorageInstance.Retention entries
+// missing type/config are reported deterministically without defaults.
+func TestDecodeStorageRetentionMissingFields(t *testing.T) {
+	var cfg configuration.StorageInstance
+	raw := jsontext.Value(`{
+		"type": "s3",
+		"call_parallelism": 4,
+		"time_budget": "1m",
+		"config": {},
+		"retention": {
+			"scheduled": {},
+			"manual": {"type": "count"}
+		}
+	}`)
+	err := configuration.Decode(raw, &cfg)
+	if err == nil {
+		t.Fatal("Decode accepted StorageInstance.Retention with missing type/config")
+	}
+	msg := err.Error()
+	want := []string{
+		"missing field /retention/manual/config",
+		"missing field /retention/scheduled/type",
+		"missing field /retention/scheduled/config",
+	}
+	pos := -1
+	for _, w := range want {
+		i := strings.Index(msg, w)
+		if i < 0 {
+			t.Fatalf("Decode error missing %q:\n%s", w, msg)
+		}
+		if i <= pos {
+			t.Fatalf("Decode error out of order at %q:\n%s", w, msg)
+		}
+		pos = i
 	}
 }

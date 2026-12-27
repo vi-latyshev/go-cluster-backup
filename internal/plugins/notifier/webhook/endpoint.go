@@ -192,10 +192,13 @@ func literalSecretNodes(n parse.Node, allowed map[string]struct{}) error {
 		return literalSecretBranch(t.Pipe, t.List, t.ElseList, allowed)
 	case *parse.TemplateNode:
 		return literalSecretNodes(t.Pipe, allowed)
+	case *parse.ChainNode:
+		return literalSecretNodes(t.Node, allowed)
+	case *parse.IdentifierNode:
+		if t.Ident == "secret" {
+			return errSecretArgument
+		}
 	}
-	// A bare identifier outside a command's own argument list is not the checked
-	// call form: an identifier named secret there has no arguments, and
-	// literalSecretCommand refuses it before this walk reaches it.
 	return nil
 }
 

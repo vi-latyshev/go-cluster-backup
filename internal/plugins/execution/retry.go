@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"time"
 
@@ -16,28 +17,71 @@ import (
 // here. An error that carries no class takes Unclassified, and a nil Log
 // disables the retry event.
 type Options struct {
-	Attempts     int
-	Initial      time.Duration
-	Max          time.Duration
-	Jitter       float64
-	Unclassified pluginerrors.Class
-	Log          *slog.Logger
+	Attempts      int
+	Initial       time.Duration
+	Max           time.Duration
+	Jitter        float64
+	MaxRetryAfter time.Duration
+	Unclassified  pluginerrors.Class
+	Log           *slog.Logger
 }
 
 // backoff returns the wait after a failed attempt (1-based), doubling from the
-// initial delay up to the cap, with the configured jitter fraction.
+// initial delay up to the cap without overflowing, with the configured jitter
+// fraction.
 func (o Options) backoff(attempt int) time.Duration {
 	d := o.Initial
 	for i := 1; i < attempt && d < o.Max; i++ {
+		if d > o.Max/2 {
+			d = o.Max
+			break
+		}
 		d *= 2
 	}
-	if d > o.Max {
-		d = o.Max
-	}
 	if o.Jitter > 0 {
-		d = time.Duration(float64(d) * (1 + o.Jitter*(2*rand.Float64()-1)))
+		d = jitteredBackoff(d, o.Jitter, rand.Float64())
 	}
 	return d
+}
+
+// jitteredBackoff applies symmetric jitter in [-jitter, +jitter] saturating at
+// math.MaxInt64.
+func jitteredBackoff(d time.Duration, jitter, sample float64) time.Duration {
+	scaled := float64(d) * (1 + jitter*(2*sample-1))
+	if scaled >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return time.Duration(scaled)
+}
+
+// addUpwardJitter adds upward jitter in [0, jitter*after] saturating at
+// math.MaxInt64.
+func addUpwardJitter(after time.Duration, jitter, sample float64) time.Duration {
+	extra := float64(after) * jitter * sample
+	if extra >= float64(math.MaxInt64-after) {
+		return math.MaxInt64
+	}
+	return after + time.Duration(extra)
+}
+
+// fitsDeadline reports whether waiting after (plus bound when positive)
+// finishes before left (or within left when bound is positive) without
+// overflowing.
+func fitsDeadline(left, after, bound time.Duration) bool {
+	if bound <= 0 {
+		return left > after
+	}
+	return left >= bound && left-bound >= after
+}
+
+// logRetrySkipped emits a WARN retry.skipped event when log is non-nil.
+func logRetrySkipped(log *slog.Logger, what string, attempt int, wait time.Duration, extra human.Attr) {
+	if log == nil {
+		return
+	}
+	log.Warn("retry.skipped", slog.Any("event", human.Warning("retry.skipped",
+		human.Text("what", what), human.Count("attempt", int64(attempt)),
+		human.Duration("wait", wait), extra)))
 }
 
 // Attempt runs fn until it succeeds, the error is permanent, or attempts run
@@ -50,14 +94,14 @@ func Attempt[T any](ctx context.Context, o Options, what string, fn func(ctx con
 // such as the finished notification's window: a retry starts only while its
 // wait plus bound — the upper bound of one call — still ends before the
 // context's deadline. When the next retry no longer fits, the wait is skipped
-// and the last attempt's error is returned at once. A bound of 0 fits any call
-// that starts before the deadline; a negative bound is no check at all.
+// and the last attempt's error is returned at once. A bound <= 0 checks the
+// wait alone (left > after), leaving strictly positive time for the retry.
 func AttemptWithin[T any](ctx context.Context, o Options, what string, bound time.Duration, fn func(ctx context.Context, attempt int) (T, error)) (T, error) {
 	return attempt(ctx, o, what, bound, fn)
 }
 
-// attempt is the one retry loop both entry points share: bound < 0 skips the
-// fit check, a bound of zero checks the wait alone.
+// attempt is the one retry loop both entry points share: bound <= 0 checks the
+// wait alone (left > after); a positive bound requires wait + bound <= left.
 func attempt[T any](ctx context.Context, o Options, what string, bound time.Duration, fn func(ctx context.Context, attempt int) (T, error)) (T, error) {
 	var zero T
 	for n := 1; ; n++ {
@@ -83,26 +127,24 @@ func attempt[T any](ctx context.Context, o Options, what string, bound time.Dura
 			// the configured jitter scatters it upward so parallel retries
 			// against one throttled service do not return in lockstep. It is
 			// never shortened below the hint.
+			if o.MaxRetryAfter > 0 && after > o.MaxRetryAfter {
+				logRetrySkipped(o.Log, what, n, after, human.Duration("max", o.MaxRetryAfter))
+				return zero, err
+			}
 			if o.Jitter > 0 {
-				after += time.Duration(float64(after) * o.Jitter * rand.Float64())
+				after = addUpwardJitter(after, o.Jitter, rand.Float64())
 			}
 		} else {
 			after = o.backoff(n)
 		}
 		// The fit check comes before the wait is announced or slept: a retry
-		// whose wait plus its own bound would cross the caller's deadline is
-		// not started, and the deadline never cuts a call the caller budgeted
-		// for.
-		if dl, ok := ctx.Deadline(); ok && bound >= 0 && time.Until(dl) < after+bound {
-			if o.Log != nil {
-				// The stop is part of the story, for the same reason the retry
-				// is: an attempt count short of run.retry.attempts must have a
-				// reason in the log.
-				o.Log.Info("retry.skipped", slog.Any("event", human.Warning("retry.skipped",
-					human.Text("what", what), human.Count("attempt", int64(n)),
-					human.Duration("wait", after), human.Duration("left", time.Until(dl)))))
+		// whose wait (plus bound when positive) would reach or cross the
+		// caller's deadline is not started.
+		if dl, ok := ctx.Deadline(); ok {
+			if left := time.Until(dl); !fitsDeadline(left, after, bound) {
+				logRetrySkipped(o.Log, what, n, after, human.Duration("left", left))
+				return zero, err
 			}
-			return zero, err
 		}
 		if o.Log != nil {
 			// A retry is part of the story the log tells, not a debug detail:

@@ -316,19 +316,19 @@ func (e *Env) loadImages(refs ...string) error {
 		return fmt.Errorf("create image dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	// One save for every image: `docker save` reads each image's layers out of
-	// the daemon and that export is the expensive half, so a per-image save paid
-	// it once per ref. The one tarball is then streamed into each node's
-	// containerd.
-	tar := filepath.Join(dir, "images.tar")
-	save := append([]string{"save", "-o", tar}, refs...)
-	if out, err := e.exec("", "docker", save...); err != nil {
-		return fmt.Errorf("docker save: %w\n%s", err, out)
-	}
-	for _, node := range nodes {
-		if err := importInto(tar, node); err != nil {
-			return fmt.Errorf("load images into %s: %w", node, err)
+	// Save and import one image at a time so neither a single docker save nor
+	// the temp tarball grows with the full set.
+	tar := filepath.Join(dir, "image.tar")
+	for _, ref := range refs {
+		if out, err := e.execTimeout(5*time.Minute, "", "docker", "save", "-o", tar, ref); err != nil {
+			return fmt.Errorf("docker save %s: %w\n%s", ref, err, out)
 		}
+		for _, node := range nodes {
+			if err := importInto(tar, node); err != nil {
+				return fmt.Errorf("load image %s into %s: %w", ref, node, err)
+			}
+		}
+		_ = os.Remove(tar)
 	}
 	return nil
 }
@@ -340,7 +340,7 @@ func importInto(tar, node string) error {
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	var buf bytes.Buffer
 	cmd := exec.CommandContext(ctx, "docker", "exec", "-i", node, "ctr", "-n", "k8s.io", "images", "import", "-")
@@ -425,7 +425,11 @@ func containerdRef(ref string) string {
 // bounded, so a command that hangs (a kubectl exec into a process that never
 // exits) fails the poll instead of wedging the suite.
 func (e *Env) exec(stdin, name string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	return e.execTimeout(3*time.Minute, stdin, name, args...)
+}
+
+func (e *Env) execTimeout(timeout time.Duration, stdin, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = extcmd.ReplaceEnv(os.Environ(), "KUBECONFIG="+e.Kubeconfig)

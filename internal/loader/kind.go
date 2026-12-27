@@ -93,12 +93,12 @@ func Register[T any](r *Registry, k Kind[T], v T) error {
 
 // All returns the contributions of one kind: every compiled one for a Schema
 // kind, only active ones otherwise. A kind without contributions returns nil.
-func All[T any](r *Registry, k Kind[T]) []T {
+func All[T any](r *Registry, sel Selection, k Kind[T]) []T {
 	box, ok := r.kinds[k.name].(*kindBox[T])
 	if !ok {
 		return nil
 	}
-	return box.values(r.isActive)
+	return box.values(r.activePredicate(sel))
 }
 
 // Service is a unique kind with an exactly-one accessor. Use it only to invert
@@ -177,11 +177,11 @@ func Provide[T any](r *Registry, s Service[T], v T) error {
 // Use returns the one active binding of a service. It answers false when no
 // provider is active, and also when more than one is: an ambiguous binding is
 // refused, never resolved by registration order, and Health names it.
-func Use[T any](r *Registry, s Service[T]) (T, bool) {
+func Use[T any](r *Registry, sel Selection, s Service[T]) (T, bool) {
 	var zero T
 	box, ok := r.services[s.name].(*serviceBox[T])
 	if !ok {
 		return zero, false
 	}
-	return box.use(r.isActive)
+	return box.use(r.activePredicate(sel))
 }

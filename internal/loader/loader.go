@@ -28,20 +28,18 @@ type Spec struct {
 }
 
 // Registry is one compiled set. Create it with New; after registration it is
-// read-only apart from ApplySelection, which records the active set.
+// strictly read-only.
 type Registry struct {
-	specs             map[string]*pluginEntry
-	order             []string
-	imports           Imports
-	kinds             map[string]any
-	services          map[string]any
-	roles             map[string]*roleEntry
-	roleOrder         []string
-	def               *roleEntry
-	hooks             map[string]map[string]Lifecycle
-	active            map[string]bool
-	current           string
-	selectionProblems []string
+	specs     map[string]*pluginEntry
+	order     []string
+	imports   Imports
+	kinds     map[string]any
+	services  map[string]any
+	roles     map[string]*roleEntry
+	roleOrder []string
+	def       *roleEntry
+	hooks     map[string]map[string]Lifecycle
+	current   string
 }
 
 type pluginEntry struct {
@@ -145,34 +143,14 @@ func Dependencies(r *Registry, id string) ([]string, bool) {
 	return deps, true
 }
 
-// Active reports whether a compiled plugin is in the active set. Before a
-// selection is applied every compiled plugin counts as active.
-func Active(r *Registry, id string) bool { return r.isActive(id) }
-
-func (r *Registry) isActive(id string) bool {
-	if _, ok := r.specs[id]; !ok {
-		return false
-	}
-	return r.active == nil || r.active[id]
-}
-
-// ActiveIDs lists the effective active set in registration order. It is what
-// offline role and instance checks read after ApplySelection: a disabled
-// plugin is absent, a library is present whatever the deployment listed.
-func ActiveIDs(r *Registry) []string {
-	out := make([]string, 0, len(r.order))
-	for _, id := range r.order {
-		if r.isActive(id) {
-			out = append(out, id)
-		}
-	}
-	return out
+func (r *Registry) activePredicate(sel Selection) func(string) bool {
+	return func(id string) bool { _, ok := r.specs[id]; return ok && sel.active[id] }
 }
 
 // FloorIDs lists the effective floor set in registration order: every plugin
 // whose Spec declares Floor, plus transitively every effective dependency of
 // one. Declared-Floor and promoted dependencies are indistinguishable here —
-// both are mandatory, and ApplySelection refuses either as a disable. This is
+// both are mandatory, and ResolveSelection refuses either as a disable. This is
 // the closure the generated floor manifest lists.
 func FloorIDs(r *Registry) []string {
 	set := floorSet(r)

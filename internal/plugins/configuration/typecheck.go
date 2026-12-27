@@ -546,7 +546,7 @@ func checkTemplate(t *template.Template, root reflect.Type, funcs template.FuncM
 	}
 	// Every definition is walked, called or not; one with no call site (or
 	// reached only through an unknown dot) is checked with an unknown dot.
-	for name := range defs {
+	for _, name := range sortedKeys(defs) {
 		if analyzed[name] {
 			continue
 		}

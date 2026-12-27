@@ -2,22 +2,25 @@ package configuration
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"encoding/json/jsontext"
 
+	"github.com/vi-latyshev/go-cluster-backup/internal/loader"
 	pluginerrors "github.com/vi-latyshev/go-cluster-backup/internal/plugins/errors"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/model"
 )
 
 func validRetryConfig() RetryConfig {
 	return RetryConfig{
-		Attempts:     1,
-		InitialDelay: model.Duration(time.Millisecond),
-		MaxDelay:     model.Duration(time.Millisecond),
-		Jitter:       0,
+		Attempts:      1,
+		InitialDelay:  model.Duration(time.Millisecond),
+		MaxDelay:      model.Duration(time.Millisecond),
+		MaxRetryAfter: model.Duration(2 * time.Minute),
+		Jitter:        0,
 	}
 }
 
@@ -91,6 +94,9 @@ func TestConfigValidateRejectsEveryField(t *testing.T) {
 		{"storage max_total_bytes", func(c *Config) {
 			c.Storages = map[string]StorageInstance{"s": {Type: "fake", MaxTotalBytes: -1, TimeBudget: model.Duration(time.Second)}}
 		}, "max_total_bytes must not be negative"},
+		{"storage slash key", func(c *Config) {
+			c.Storages = map[string]StorageInstance{"a/b": {Type: "fake", MaxTotalBytes: -1, TimeBudget: model.Duration(time.Second)}}
+		}, "/storages/a~1b/max_total_bytes must not be negative"},
 		{"storage call_parallelism", func(c *Config) {
 			c.Storages = map[string]StorageInstance{"s": {Type: "fake", TimeBudget: model.Duration(time.Second)}}
 		}, "call_parallelism must be at least 1"},
@@ -131,6 +137,9 @@ func TestConfigValidateRejectsEveryField(t *testing.T) {
 			c.Run.Retry.InitialDelay = model.Duration(2 * time.Millisecond)
 			c.Run.Retry.MaxDelay = model.Duration(time.Millisecond)
 		}, "max_delay must not be smaller"},
+		{"run retry max_retry_after negative", func(c *Config) {
+			c.Run.Retry.MaxRetryAfter = model.Duration(-time.Second)
+		}, "/run/retry/max_retry_after must not be negative"},
 		{"run retry jitter", func(c *Config) { c.Run.Retry.Jitter = 1 }, "jitter must be in [0, 1)"},
 	}
 	for _, tc := range cases {
@@ -152,11 +161,55 @@ func TestConfigValidateAcceptsACompleteRunConfig(t *testing.T) {
 	if err := baseConfig().Validate(); err != nil {
 		t.Fatalf("a complete config was refused: %v", err)
 	}
+	zeroCap := baseConfig()
+	zeroCap.Run.Retry.MaxRetryAfter = 0
+	if err := zeroCap.Validate(); err != nil {
+		t.Fatalf("max_retry_after=0 was refused: %v", err)
+	}
 	// A config with no run and no restore section is the restore-only shape: it
 	// carries no run knobs and is still valid.
 	only := &Config{Layout: LayoutConfig{ManualIDSuffix: "-manual"}}
 	if err := only.Validate(); err != nil {
 		t.Fatalf("a run-less config was refused: %v", err)
+	}
+}
+
+func TestConfigValidateRetentionErrorOrder(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Storages = map[string]StorageInstance{
+		"s": {
+			Type:            "fake",
+			CallParallelism: 1,
+			TimeBudget:      model.Duration(time.Second),
+			Retention: map[string]*Instance{
+				"z": {Type: "keep"},
+				"a": {Type: "keep"},
+				"m": {Type: "keep"},
+			},
+		},
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate accepted unknown retention run kinds")
+	}
+	msg := err.Error()
+	ia := strings.Index(msg, "/storages/s/retention/a")
+	im := strings.Index(msg, "/storages/s/retention/m")
+	iz := strings.Index(msg, "/storages/s/retention/z")
+	if ia < 0 || im < 0 || iz < 0 || ia >= im || im >= iz {
+		t.Fatalf("retention errors are not sorted deterministically:\n%s", msg)
+	}
+}
+
+func TestPointerAndAppendPointerEscaping(t *testing.T) {
+	if got, want := Pointer("plugins", "config", "source/postgres"), "/plugins/config/source~1postgres"; got != want {
+		t.Errorf("Pointer = %q, want %q", got, want)
+	}
+	if got, want := Pointer("a~b", "c/d", "e~f/g"), "/a~0b/c~1d/e~0f~1g"; got != want {
+		t.Errorf("Pointer escaping = %q, want %q", got, want)
+	}
+	if got, want := AppendPointer("/base", "x/y", "z~w"), "/base/x~1y/z~0w"; got != want {
+		t.Errorf("AppendPointer escaping = %q, want %q", got, want)
 	}
 }
 
@@ -169,8 +222,9 @@ func TestConfigPluginsValidation(t *testing.T) {
 		plugins *Plugins
 		want    string
 	}{
-		{"a malformed settings key", &Plugins{Config: map[string]jsontext.Value{"source/": jsontext.Value(`{}`)}}, "/plugins/config/source/: not a plugin ID"},
-		{"a null settings block", &Plugins{Config: map[string]jsontext.Value{"source/x": jsontext.Value(`null`)}}, "is null"},
+		{"a malformed settings key", &Plugins{Config: map[string]jsontext.Value{"source/": jsontext.Value(`{}`)}}, "/plugins/config/source~1: not a plugin ID"},
+		{"a null settings block", &Plugins{Config: map[string]jsontext.Value{"source/x": jsontext.Value(`null`)}}, "/plugins/config/source~1x is null"},
+		{"an escaped factory settings key", &Plugins{Config: map[string]jsontext.Value{"source/postgres": jsontext.Value(`{"a":null}`)}}, "/plugins/config/source~1postgres/a is null"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -228,27 +282,24 @@ func TestSelectAppliesBundlesThenDisabled(t *testing.T) {
 		{Name: "no-b", Disables: []string{"source/b"}},
 	}
 	plugins := &Plugins{Bundles: []string{"minimal"}, Disabled: []string{"source/a"}}
-	active, errs := plugins.Select(compiled, bundles)
+	disabled, errs := plugins.Select(compiled, bundles)
 	if len(errs) != 0 {
 		t.Fatalf("Select = %v, want no errors", errs)
 	}
-	if active.Enabled("source/a") || !active.Enabled("source/b") || active.Enabled("processor/x") {
-		t.Errorf("the selection resolved wrong: %v", active)
+	if !slices.Equal(disabled, []string{"processor/x", "source/a"}) {
+		t.Errorf("Select disabled = %v, want [processor/x source/a]", disabled)
 	}
 
-	// A zero selection — no plugins root at all — enables everything.
+	// A zero selection — no plugins root at all — disables nothing.
 	var none *Plugins
-	active, errs = none.Select(compiled, bundles)
-	if len(errs) != 0 || !active.Enabled("source/a") {
-		t.Fatalf("a nil plugins root = (%v, %v), want everything enabled", active, errs)
-	}
-	if !(Active{}).Enabled("anything") {
-		t.Error("the zero Active does not enable everything")
+	disabled, errs = none.Select(compiled, bundles)
+	if len(errs) != 0 || len(disabled) != 0 {
+		t.Fatalf("a nil plugins root = (%v, %v), want no disables and no errors", disabled, errs)
 	}
 }
 
 // TestSelectRefusesBrokenSelections: every way a selection can go wrong is an
-// error, and the active set still carries every compiled ID.
+// error, and invalid entries are dropped from the disabled list.
 func TestSelectRefusesBrokenSelections(t *testing.T) {
 	compiled := []string{"source/a"}
 	cases := []struct {
@@ -267,26 +318,29 @@ func TestSelectRefusesBrokenSelections(t *testing.T) {
 	off := map[string]bool{"a disabled id listed twice": true}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			active, errs := c.plugins.Select(compiled, c.bundles)
+			disabled, errs := c.plugins.Select(compiled, c.bundles)
 			if !anyErrHas(errs, c.want) {
 				t.Fatalf("Select = %v, want %q", errs, c.want)
 			}
-			if active.Enabled("source/a") == off[c.name] {
-				t.Errorf("the invalid selection resolved %v: %v", c.name, active)
+			if slices.Contains(disabled, "source/a") != off[c.name] {
+				t.Errorf("the invalid selection resolved %v: %v", c.name, disabled)
 			}
 		})
 	}
 }
 
-func TestActiveEnabledAndActiveFrom(t *testing.T) {
-	active := ActiveFrom([]string{"source/a"})
-	if !active.Enabled("source/a") || active.Enabled("source/b") {
-		t.Fatalf("ActiveFrom = %v", active)
+func selectableLoader(t *testing.T, ids ...string) *loader.Registry {
+	t.Helper()
+	lr := loader.New()
+	seam := loader.NewKind[string]("test.selectable", loader.KindOptions[string]{})
+	for _, id := range ids {
+		if err := loader.Add(lr, loader.Spec{ID: id}, func(r *loader.Registry) error {
+			return loader.Register(r, seam, id)
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	var zero Active
-	if !zero.Enabled("whatever") {
-		t.Error("the zero Active does not enable everything")
-	}
+	return lr
 }
 
 // TestRequiredRolesAndCheckRoles: a present run, stage or restore section needs
@@ -295,9 +349,11 @@ func TestActiveEnabledAndActiveFrom(t *testing.T) {
 func TestRequiredRolesAndCheckRoles(t *testing.T) {
 	roles := Roles{
 		RoleBackup:  {"workflow/backup"},
-		RoleStage:   {"workflow/stage"},
+		RoleStage:   {"workflow-stage"},
 		RoleRestore: {"workflow/restore"},
 	}
+	lr := selectableLoader(t, "workflow/backup", "workflow-stage", "workflow/restore")
+	allActive := loader.AllActive(lr)
 	cfg := &Config{
 		Run:     &RunConfig{},
 		Stage:   &StageConfig{},
@@ -306,17 +362,20 @@ func TestRequiredRolesAndCheckRoles(t *testing.T) {
 	if got := strings.Join(roleNames(cfg.RequiredRoles()), ","); got != "backup-job,stage-job,restore-job" {
 		t.Fatalf("RequiredRoles = %s", got)
 	}
-	if errs := cfg.CheckRoles(Active{}, roles); len(errs) != 0 {
+	if errs := cfg.CheckRoles(allActive, roles); len(errs) != 0 {
 		t.Fatalf("CheckRoles with every provider active = %v", errs)
 	}
 	// No section, no role.
-	if errs := (&Config{}).CheckRoles(Active{}, nil); len(errs) != 0 {
+	if errs := (&Config{}).CheckRoles(allActive, nil); len(errs) != 0 {
 		t.Fatalf("CheckRoles of a section-less config = %v", errs)
 	}
 	// A selected-off provider leaves its role unavailable, and the error names
 	// the section that needs it.
-	active := ActiveFrom([]string{"workflow/stage"})
-	errs := cfg.CheckRoles(active, roles)
+	onlyStage, problems := loader.ResolveSelection(lr, []string{"workflow/backup", "workflow/restore"})
+	if len(problems) != 0 {
+		t.Fatalf("ResolveSelection = %v", problems)
+	}
+	errs := cfg.CheckRoles(onlyStage, roles)
 	if len(errs) != 2 {
 		t.Fatalf("CheckRoles = %v, want the backup and restore roles refused", errs)
 	}
@@ -326,11 +385,11 @@ func TestRequiredRolesAndCheckRoles(t *testing.T) {
 		}
 	}
 	// A role with no compiled provider at all is unavailable too.
-	if errs := (&Config{Run: &RunConfig{}}).CheckRoles(Active{}, nil); len(errs) != 1 {
+	if errs := (&Config{Run: &RunConfig{}}).CheckRoles(allActive, nil); len(errs) != 1 {
 		t.Fatalf("CheckRoles without providers = %v, want the role refused", errs)
 	}
 	// The stage section names itself in its refusal too.
-	if errs := (&Config{Stage: &StageConfig{}}).CheckRoles(ActiveFrom(nil), roles); !anyErrHas(errs, `/stage: the section needs the "stage-job" role`) {
+	if errs := (&Config{Stage: &StageConfig{}}).CheckRoles(loader.Selection{}, roles); !anyErrHas(errs, `/stage: the section needs the "stage-job" role`) {
 		t.Fatalf("CheckRoles of a stage-only config = %v", errs)
 	}
 }
@@ -388,8 +447,10 @@ func TestCheckRulesReportsEveryFailure(t *testing.T) {
 			Pipeline: []string{""}, Importance: "maybe", Sensitivity: "weird", RateLimit: -1,
 		}}, nil
 	}
+	lr := selectableLoader(t, "discovery/testkit", "source/testkit", "processor/testkit")
+	allActive := loader.AllActive(lr)
 	cfg.Discoveries["envelope"] = Instance{Type: "envelope", Config: jsontext.Value(`{"rules":[]}`)}
-	errs := CheckRules(schema, Active{}, cfg)
+	errs := CheckRules(schema, allActive, cfg)
 	for _, want := range []string{
 		"/discoveries/broken/config: reading the rules",
 		"unknown source type \"ghost\"",
@@ -413,12 +474,12 @@ func TestCheckRulesReportsEveryFailure(t *testing.T) {
 	// escaped the RFC 6901 way.
 	cfg.Discoveries["sl/ash"] = Instance{Type: "testkit", Config: jsontext.Value(
 		`{"rules":[{"name":"r","source":{"type":"testkit","config":{}},"pipeline":["pack"],"min_matches":0}]}`)}
-	errs = CheckRules(schema, Active{}, cfg)
+	errs = CheckRules(schema, allActive, cfg)
 	for _, want := range []string{
-		"missing field /discoveries/shape/rules/0/source/config/address",
-		"unknown field /discoveries/shape/rules/0/source/config/adress",
-		"/discoveries/shape/rules/0/source/config/timeout is null",
-		"missing field /discoveries/sl~1ash/rules/0/source/config/address",
+		"missing field /discoveries/shape/config/rules/0/source/config/address",
+		"unknown field /discoveries/shape/config/rules/0/source/config/adress",
+		"/discoveries/shape/config/rules/0/source/config/timeout is null",
+		"missing field /discoveries/sl~1ash/config/rules/0/source/config/address",
 	} {
 		if !anyErrHas(errs, want) {
 			t.Errorf("CheckRules does not report %q:\n%v", want, errs)
@@ -426,13 +487,16 @@ func TestCheckRulesReportsEveryFailure(t *testing.T) {
 	}
 
 	// A source type the selection leaves off can never produce one.
-	disabled := []string{"source/testkit"}
-	active, errs := (&Plugins{Disabled: disabled}).Select([]string{"discovery/testkit", "source/testkit", "processor/testkit"}, nil)
+	disabled, errs := (&Plugins{Disabled: []string{"source/testkit"}}).Select([]string{"discovery/testkit", "source/testkit", "processor/testkit"}, nil)
 	if len(errs) != 0 {
 		t.Fatalf("Select: %v", errs)
 	}
+	sel, problems := loader.ResolveSelection(lr, disabled)
+	if len(problems) != 0 {
+		t.Fatalf("ResolveSelection: %v", problems)
+	}
 	cfg.Discoveries = map[string]Instance{"d": {Type: "testkit", Config: jsontext.Value(`{"rules":[{"name":"r","source":{"type":"testkit","config":{"address":"x"}},"pipeline":["pack"],"min_matches":0}]}`)}}
-	if got := CheckRules(schema, active, cfg); !anyErrHas(got, "disabled by the plugin selection") {
+	if got := CheckRules(schema, sel, cfg); !anyErrHas(got, "disabled by the plugin selection") {
 		t.Errorf("CheckRules accepted a disabled rule source: %v", got)
 	}
 
@@ -448,5 +512,50 @@ func TestExtractRulesSkipsAnEmptyType(t *testing.T) {
 	rules, errs := ExtractRules(testKit(), map[string]Instance{"d": {Config: jsontext.Value(`{}`)}})
 	if errs != nil || len(rules) != 0 {
 		t.Fatalf("ExtractRules = (%v, %v), want nothing", rules, errs)
+	}
+}
+
+// TestCheckDefaultsRetentionEnvelopePointer: multi-segment instance kind paths
+// keep literal slashes in error pointers instead of escaping them.
+func TestCheckDefaultsRetentionEnvelopePointer(t *testing.T) {
+	_, err := LoadDefaults(testKit(), []jsontext.Value{jsontext.Value(`{"instance":{"retention":{"bogus":1}}}`)})
+	if err == nil {
+		t.Fatal("LoadDefaults accepted an unknown key under instance.retention")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "/storages/*/retention/*/bogus") {
+		t.Fatalf("error %q lacks /storages/*/retention/*/bogus", msg)
+	}
+	if strings.Contains(msg, "/storages~1*~1retention~1*/*") {
+		t.Fatalf("error %q escaped multi-segment path", msg)
+	}
+}
+
+// TestCheckRulesZeroSelection: an unresolved zero selection does not mark valid
+// discovery rules as disabled and still surfaces nested shape errors.
+func TestCheckRulesZeroSelection(t *testing.T) {
+	schema := testKit()
+	cfg := &Config{
+		Processors: map[string]Instance{"pack": {Type: "testkit"}},
+		Discoveries: map[string]Instance{
+			"ok": {Type: "testkit", Config: jsontext.Value(`{"rules":[{"name":"r","source":{"type":"testkit","config":{"address":"x","timeout":"30s"}},"pipeline":["pack"],"min_matches":0}]}`)},
+		},
+	}
+	if errs := CheckRules(schema, loader.Selection{}, cfg); len(errs) != 0 {
+		t.Fatalf("CheckRules with zero selection rejected a valid rule: %v", errs)
+	}
+
+	cfg.Discoveries["bad"] = Instance{Type: "testkit", Config: jsontext.Value(`{"rules":[{"name":"r","source":{"type":"testkit","config":{"adress":"x","timeout":"30s"}},"pipeline":["pack"],"min_matches":0}]}`)}
+	errs := CheckRules(schema, loader.Selection{}, cfg)
+	for _, want := range []string{
+		"missing field /discoveries/bad/config/rules/0/source/config/address",
+		"unknown field /discoveries/bad/config/rules/0/source/config/adress",
+	} {
+		if !anyErrHas(errs, want) {
+			t.Errorf("CheckRules does not report %q:\n%v", want, errs)
+		}
+	}
+	if anyErrHas(errs, "disabled by the plugin selection") {
+		t.Errorf("CheckRules falsely flagged a rule as disabled with zero selection:\n%v", errs)
 	}
 }

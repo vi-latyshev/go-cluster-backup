@@ -10,6 +10,7 @@ import (
 	"github.com/vi-latyshev/go-cluster-backup/internal/loader"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/configuration"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/instances"
+	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/kubeapi/kubeapitest"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/model"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/reporting"
 )
@@ -105,5 +106,25 @@ func TestApplyPublishesTheProviderSchema(t *testing.T) {
 	var schema configuration.ProviderSchema = factories
 	if _, ok := schema.ProviderConfigType(reporting.Spec.ID); !ok {
 		t.Fatalf("the registry no longer satisfies configuration.ProviderSchema for %q", reporting.Spec.ID)
+	}
+}
+
+// TestReporterCloseIsIdempotent: Close is safe before any walk and repeatable
+// after one.
+func TestReporterCloseIsIdempotent(t *testing.T) {
+	srv := kubeapitest.New(t)
+	previousJobFixtures(t, srv)
+	rep := newReporterIn(t, srv)
+	if err := rep.Close(); err != nil {
+		t.Fatalf("Close before walk failed: %v", err)
+	}
+	if job := rep.PreviousJob(context.Background()); job.Unavailable != "" {
+		t.Fatalf("walk after early Close reported unavailable: %q", job.Unavailable)
+	}
+	if err := rep.Close(); err != nil {
+		t.Fatalf("first Close after walk failed: %v", err)
+	}
+	if err := rep.Close(); err != nil {
+		t.Fatalf("second Close after walk failed: %v", err)
 	}
 }

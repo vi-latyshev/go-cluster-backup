@@ -108,7 +108,7 @@ func TestApplyContributesCompiledDescriptor(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ds := loader.All(lr, instances.Descriptors)
+	ds := loader.All(lr, loader.Selection{}, instances.Descriptors)
 	if len(ds) != 1 {
 		t.Fatalf("descriptors %+v", ds)
 	}
@@ -474,6 +474,34 @@ func TestTheObjectHoldsOnlyTheLease(t *testing.T) {
 	record := readRecord(t, srv)
 	if record.Holder != "run-b" || record.Kind != model.RunKindScheduled {
 		t.Fatalf("stored claim = %+v, want run-b", record)
+	}
+}
+
+// TestCloseIsIdempotent verifies Close is safe before first use, after
+// Check/Acquire, and on repeated calls.
+func TestCloseIsIdempotent(t *testing.T) {
+	srv := kubeapitest.New(t)
+	srv.AddConfigMap(namespace, name, map[string]string{})
+	c := newCatalogIn(t, srv)
+	closer, ok := c.(io.Closer)
+	if !ok {
+		t.Fatal("catalog does not implement io.Closer")
+	}
+	ctx := context.Background()
+	if err := closer.Close(); err != nil {
+		t.Fatalf("Close before use = %v", err)
+	}
+	if err := c.(instances.Checker).Check(ctx); err != nil {
+		t.Fatalf("Check after Close = %v", err)
+	}
+	if _, err := c.Acquire(ctx, catalog.LeaseRequest{Holder: "run-close", Kind: model.RunKindScheduled}); err != nil {
+		t.Fatalf("Acquire after Check = %v", err)
+	}
+	if err := closer.Close(); err != nil {
+		t.Fatalf("first Close after use = %v", err)
+	}
+	if err := closer.Close(); err != nil {
+		t.Fatalf("second Close after use = %v", err)
 	}
 }
 

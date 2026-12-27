@@ -125,6 +125,17 @@ func TestRenderFloorManifestError(t *testing.T) {
 	wantSubstring(t, err, "encode floor manifest: boom")
 }
 
+// TestRenderFormatError proves the unprovokable formatter failure is reported.
+func TestRenderFormatError(t *testing.T) {
+	original := formatSource
+	formatSource = func([]byte) ([]byte, error) {
+		return nil, errors.New("boom")
+	}
+	t.Cleanup(func() { formatSource = original })
+	_, err := render(copyTree(t, fixtureModule))
+	wantSubstring(t, err, "boom")
+}
+
 // TestRenderImportsJoinsEdges proves one row lists every edge with separators.
 func TestRenderImportsJoinsEdges(t *testing.T) {
 	var b bytes.Buffer
@@ -230,39 +241,85 @@ func TestRenderErrors(t *testing.T) {
 	}
 }
 
-// TestRenderRejectsReservedAndDuplicatePackageNames proves the composition root
-// cannot be generated into a file the compiler would refuse.
-func TestRenderRejectsReservedAndDuplicatePackageNames(t *testing.T) {
+// TestRenderAliasesReservedAndDuplicatePackageNames proves reserved and
+// duplicate package names get deterministic, formatted import aliases while
+// non-colliding packages remain unaliased.
+func TestRenderAliasesReservedAndDuplicatePackageNames(t *testing.T) {
 	tests := []struct {
-		name  string
-		files map[string]string
-		want  string
+		name     string
+		files    map[string]string
+		contains []string
+		absent   []string
 	}{
 		{
-			name: "reserved package name",
+			name: "reserved package names",
 			files: map[string]string{
-				"internal/plugins/x/loader/plugin.go": "package loader\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"x\", Summary: \"x\"}\n",
+				"internal/plugins/x/loader/plugin.go":     "package loader\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"x-loader\", Summary: \"x\"}\n",
+				"internal/plugins/x/instances/plugin.go":  "package instances\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"x-instances\", Summary: \"x\"}\n",
+				"internal/plugins/x/components/plugin.go": "package components\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"x-components\", Summary: \"x\"}\n",
+				"internal/plugins/unique/plugin.go":       "package unique\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"unique\", Summary: \"u\"}\n",
 			},
-			want: `reserved package name "loader"`,
+			contains: []string{
+				`x_components "example.test/app/internal/plugins/x/components"`,
+				`x_instances "example.test/app/internal/plugins/x/instances"`,
+				`x_loader "example.test/app/internal/plugins/x/loader"`,
+				`{x_components.Spec, nil},`,
+				`{x_instances.Spec, nil},`,
+				`{x_loader.Spec, nil},`,
+				"\t\"example.test/app/internal/plugins/unique\"\n",
+				`{unique.Spec, nil},`,
+			},
+			absent: []string{
+				`unique "example.test/app/internal/plugins/unique"`,
+			},
 		},
 		{
-			name:  "another package named instances",
-			files: map[string]string{"internal/plugins/x/instances/plugin.go": "package instances\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"x\", Summary: \"x\"}\n"},
-			want:  `uses the reserved package name "instances"`,
+			name: "duplicate package names",
+			files: map[string]string{
+				"internal/plugins/source/s3/plugin.go":  "package s3\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"source/s3\", Summary: \"src\"}\n",
+				"internal/plugins/storage/s3/plugin.go": "package s3\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"storage/s3\", Summary: \"dst\"}\n",
+			},
+			contains: []string{
+				`source_s3 "example.test/app/internal/plugins/source/s3"`,
+				`storage_s3 "example.test/app/internal/plugins/storage/s3"`,
+				`{source_s3.Spec, nil},`,
+				`{storage_s3.Spec, nil},`,
+			},
 		},
 		{
-			name: "duplicate package name",
+			name: "hyphenated duplicate package names collide with derived identifier",
 			files: map[string]string{
-				"internal/plugins/a/same/plugin.go": "package same\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"a\", Summary: \"a\"}\n",
-				"internal/plugins/b/same/plugin.go": "package same\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"b\", Summary: \"b\"}\n",
+				"internal/plugins/a/my-pkg/plugin.go": "package mypkg\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"a-mypkg\", Summary: \"a\"}\n",
+				"internal/plugins/b/my-pkg/plugin.go": "package mypkg\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"b-mypkg\", Summary: \"b\"}\n",
+				"internal/plugins/other/plugin.go":    "package a_my_pkg\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"other\", Summary: \"o\"}\n",
 			},
-			want: `share the package name "same"`,
+			contains: []string{
+				`a_my_pkg_2 "example.test/app/internal/plugins/a/my-pkg"`,
+				`b_my_pkg "example.test/app/internal/plugins/b/my-pkg"`,
+				"\t\"example.test/app/internal/plugins/other\"\n",
+				`{a_my_pkg_2.Spec, nil},`,
+				`{b_my_pkg.Spec, nil},`,
+				`{a_my_pkg.Spec, nil},`,
+			},
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := render(moduleTree(t, test.files))
-			wantSubstring(t, err, test.want)
+			outputs, err := render(moduleTree(t, test.files))
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			code := string(outputs[1].data)
+			for _, want := range test.contains {
+				if !strings.Contains(code, want) {
+					t.Errorf("components output misses %q:\n%s", want, code)
+				}
+			}
+			for _, no := range test.absent {
+				if strings.Contains(code, no) {
+					t.Errorf("components output unexpectedly contains %q:\n%s", no, code)
+				}
+			}
 		})
 	}
 }
@@ -419,5 +476,24 @@ func TestCompositionRootReusesTheInstancesImport(t *testing.T) {
 	}
 	if want := "{instances.Spec, nil},"; !strings.Contains(code, want) {
 		t.Errorf("the registry plugin has no registration entry %q:\n%s", want, code)
+	}
+}
+
+// TestRenderIgnoresNonPluginDirFactoryFlag proves a test-kit package outside
+// isPluginDir cannot flip factory to true for a real plugin sharing its id.
+func TestRenderIgnoresNonPluginDirFactoryFlag(t *testing.T) {
+	root := moduleTree(t, map[string]string{
+		"internal/plugins/instances/instances.go": instancesSource,
+		"internal/plugins/source/source.go":       "package source\n\nimport \"example.test/app/internal/plugins/instances\"\n\ntype Source interface{}\nvar Kind = instances.NewKind[Source](\"source\")\n",
+		"internal/plugins/p/plugin.go":            "package p\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"source/fake\", Summary: \"non-factory\"}\n",
+		"internal/plugins/faketest/plugin.go":     "package faketest\n\nimport (\n\t\"example.test/app/internal/loader\"\n\t\"example.test/app/internal/plugins/instances\"\n\t\"example.test/app/internal/plugins/source\"\n)\n\nvar Spec = loader.Spec{ID: instances.ID(source.Kind.Name(), \"fake\"), Summary: \"test kit\"}\n",
+	})
+	outputs, err := render(root)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	manifest := string(outputs[2].data)
+	if !strings.Contains(manifest, "\"id\": \"source/fake\",\n      \"factory\": false,") {
+		t.Errorf("floor manifest marked non-factory plugin as factory:\n%s", manifest)
 	}
 }

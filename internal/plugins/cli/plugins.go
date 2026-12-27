@@ -63,7 +63,7 @@ func pluginsCheck(opts Options, args []string, stdout, stderr io.Writer) int {
 	if fs.NArg() != 0 {
 		return usageError(stderr, opts.Program, "plugins check", "it takes no arguments")
 	}
-	if err := errors.Join(validator{lr: opts.Loader}.problems()...); err != nil {
+	if err := errors.Join(loaderProblems(opts.Loader, baseSelection(opts.Loader, opts.Selection))...); err != nil {
 		return failure(stderr, opts.Program, "plugins check", err)
 	}
 	if opts.Loader != nil {
@@ -157,27 +157,25 @@ func knownTypes(opts Options, reg *instances.Registry) string {
 	return strings.Join(names, ", ")
 }
 
-// validator is the one offline validation of a build: the compiled plugin graph
-// and the selection applied to it. Every diagnostic command reads it through
-// this type, so the floor rule, the Requires edges, the dependency cycle and
-// every kind's own Validate run once per command, never once per command path.
-type validator struct {
-	// lr is the compiled registry this process runs under. A build whose
-	// composition root has not threaded it has no graph to judge: the factory
-	// registry still answers the documentation and construction questions.
-	lr *loader.Registry
+// baseSelection returns sel when populated by loader.Main, or all compiled
+// plugins active when a caller invokes Main directly with a zero Selection.
+func baseSelection(lr *loader.Registry, sel loader.Selection) loader.Selection {
+	if sel.IsZero() && lr != nil {
+		return loader.AllActive(lr)
+	}
+	return sel
 }
 
-// problems returns every intrinsic problem of the compiled and selected
+// loaderProblems returns every intrinsic problem of the compiled and selected
 // registry, each as its own error so a command prints them all in one pass:
 // the selection it refused, a floor plugin leaning on an optional one, a broken
 // or cyclic dependency, and a kind whose Validate rejects its own view.
-func (v validator) problems() []error {
-	if v.lr == nil {
+func loaderProblems(lr *loader.Registry, sel loader.Selection) []error {
+	if lr == nil {
 		return nil
 	}
-	out := make([]error, 0, 4)
-	for _, p := range loader.Health(v.lr) {
+	var out []error
+	for _, p := range loader.Health(lr, sel) {
 		out = append(out, errors.New(p))
 	}
 	return out
@@ -189,21 +187,7 @@ func (v validator) problems() []error {
 // factory registry otherwise.
 func descriptors(opts Options, reg *instances.Registry) []instances.Descriptor {
 	if opts.Loader != nil {
-		return loader.All(opts.Loader, instances.Descriptors)
+		return loader.All(opts.Loader, loader.Selection{}, instances.Descriptors)
 	}
 	return reg.Descriptors()
-}
-
-// configDiagnostics aggregates the configuration's own offline diagnostics:
-// the effective selection resolved by the one plugin-owned resolver against the
-// loader's compiled set and bundle table, every present section's role, and
-// every nested discovery rule that names a source the selection disabled. They
-// are returned together with the caller's decode and reference errors, never
-// instead of them, so one `validate` reports the whole file. A missing loader
-// registry is a failure, never a fallback to "everything active".
-func configDiagnostics(opts Options, reg *instances.Registry, cfg *configuration.Config) []error {
-	active, errs := configuration.Resolve(cfg, opts.Loader)
-	errs = append(errs, cfg.CheckRoles(active, configuration.RolesFrom(opts.Loader))...)
-	errs = append(errs, configuration.CheckRules(reg, active, cfg)...)
-	return errs
 }

@@ -41,7 +41,7 @@ func doctorCommand(opts Options, reg *instances.Registry, defs *configuration.De
 	// own line, not to ask the question a second time.
 	writef(stdout, "defaults: ok (%d documents)\n", defs.Documents())
 	var problems []error
-	problems = append(problems, validator{lr: opts.Loader}.problems()...)
+	problems = append(problems, loaderProblems(opts.Loader, baseSelection(opts.Loader, opts.Selection))...)
 	// Every registered type's defaults, in the envelope of its own complete
 	// example, built: an enum or a range a plugin validates itself is a value
 	// the startup check can only read as a string, so this is where a bad one in

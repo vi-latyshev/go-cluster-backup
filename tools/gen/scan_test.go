@@ -277,32 +277,66 @@ func TestR5b_HostlessHalfExcludesTheHost(t *testing.T) {
 	}
 }
 
-// TestR5b_HostNamesAreReserved proves the composition root cannot import a host
-// under a name it already writes itself.
+// TestR5b_HostNamesAreReserved proves the composition root aliases a host
+// whose package name matches a name it already writes itself.
 func TestR5b_HostNamesAreReserved(t *testing.T) {
 	root := moduleTree(t, map[string]string{
 		"internal/plugins/cli/plugin.go": "package components\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"cli\", Summary: \"host\"}\n",
 	})
-	_, err := render(root)
-	wantSubstring(t, err, `uses the reserved package name "components"`)
+	outputs, err := render(root)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	code := string(outputs[0].data)
+	for _, want := range []string{
+		`cli "example.test/app/internal/plugins/cli"`,
+		`{cli.Spec, nil},`,
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("composition root misses %q:\n%s", want, code)
+		}
+	}
 }
 
 // TestCheckNamesAndWriteImports proves the two generated-file helpers directly:
-// a reserved name, two plugins sharing a name and duplicate import paths.
+// deterministic aliasing for reserved and duplicate package names, unaliased
+// distinct names, and sorted, deduplicated import blocks.
 func TestCheckNamesAndWriteImports(t *testing.T) {
 	reserved := map[string]bool{"components": true}
-	if err := checkNames([]*plugin{{path: "a", name: "components"}}, reserved); err == nil {
-		t.Error("a reserved name was accepted")
+	reservedEntries := []entry{{plugin: &plugin{dir: "internal/plugins/cli", path: "a", name: "components"}}}
+	assignAliases(reservedEntries, reserved)
+	if got := reservedEntries[0]; got.alias != "cli" || got.ident != "cli" {
+		t.Errorf("reserved entry = (alias:%q ident:%q), want (cli, cli)", got.alias, got.ident)
 	}
-	if err := checkNames([]*plugin{{path: "a", name: "same"}, {path: "b", name: "same"}}, nil); err == nil {
-		t.Error("a duplicate package name was accepted")
+	dupEntries := []entry{
+		{plugin: &plugin{dir: "internal/plugins/source/s3", path: "a", name: "same"}},
+		{plugin: &plugin{dir: "internal/plugins/storage/s3", path: "b", name: "same"}},
 	}
-	if err := checkNames([]*plugin{{path: "a", name: "a"}, {path: "b", name: "b"}}, nil); err != nil {
-		t.Errorf("distinct names refused: %v", err)
+	assignAliases(dupEntries, nil)
+	if got := dupEntries[0]; got.alias != "source_s3" || got.ident != "source_s3" {
+		t.Errorf("dup entry[0] = (alias:%q ident:%q), want (source_s3, source_s3)", got.alias, got.ident)
+	}
+	if got := dupEntries[1]; got.alias != "storage_s3" || got.ident != "storage_s3" {
+		t.Errorf("dup entry[1] = (alias:%q ident:%q), want (storage_s3, storage_s3)", got.alias, got.ident)
+	}
+	distinct := []entry{
+		{plugin: &plugin{dir: "internal/plugins/a", path: "a", name: "a"}},
+		{plugin: &plugin{dir: "internal/plugins/b", path: "b", name: "b"}},
+	}
+	assignAliases(distinct, nil)
+	if got := distinct[0]; got.alias != "" || got.ident != "a" {
+		t.Errorf("distinct entry[0] = (alias:%q ident:%q), want (\"\", a)", got.alias, got.ident)
+	}
+	if got := distinct[1]; got.alias != "" || got.ident != "b" {
+		t.Errorf("distinct entry[1] = (alias:%q ident:%q), want (\"\", b)", got.alias, got.ident)
 	}
 	var b bytes.Buffer
-	writeImports(&b, []string{"b", "a", "b"})
-	if got, want := b.String(), "import (\n\t\"a\"\n\t\"b\"\n)\n\n"; got != want {
+	writeImports(&b, []importSpec{
+		{path: "b"},
+		{alias: "aliased_a", path: "a"},
+		{path: "b"},
+	})
+	if got, want := b.String(), "import (\n\taliased_a \"a\"\n\t\"b\"\n)\n\n"; got != want {
 		t.Errorf("writeImports = %q, want %q", got, want)
 	}
 }

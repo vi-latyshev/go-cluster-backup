@@ -32,7 +32,7 @@ run:
   storage_parallelism: 1
   unclassified_error: transient
   notifier_failure_is_fatal: false
-  retry: {attempts: 4, initial_delay: 5s, max_delay: 40s, jitter: 0.2}
+  retry: {attempts: 4, initial_delay: 5s, max_delay: 40s, max_retry_after: 2m, jitter: 0.2}
   # The stable writer id this deployment opts into. Empty is the ordinary
   # single-writer deployment; a per-node deployment sets one per node and shares
   # the catalog between the writers of one prefix.
@@ -62,7 +62,7 @@ restore:
   spool_reserve_bytes: 1GiB
   storage_order: [primary, exchange]
   unclassified_error: transient
-  retry: {attempts: 4, initial_delay: 5s, max_delay: 40s, jitter: 0.2}
+  retry: {attempts: 4, initial_delay: 5s, max_delay: 40s, max_retry_after: 2m, jitter: 0.2}
   apply:
     postgres: {jobs: 1, no_owner: false, no_acl: false, connect_attempts: 6, connect_interval: 5s}
     files: {preserve_owner: true, side_by_side_dir: ".restore-{{ .Label }}"}
@@ -327,6 +327,7 @@ notifiers:
         Authorization: 'Bearer {{ secret "/run/secrets/webhook/authorization" }}'
       body_format: yaml
       timeout: 10s
+      ca_file: ""
       success_status: [200, 202]
       max_response_bytes: 512
       # The message of every event this receiver takes, as plain text: the first
