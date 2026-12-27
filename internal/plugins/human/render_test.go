@@ -192,10 +192,11 @@ func TestRenderAppendsMachineDetailAtDebug(t *testing.T) {
 }
 
 // TestRenderFallback: an event with no case of its own still reads — its name
-// and its text and count attributes, machine detail left out.
+// and its text, count, size and duration attributes, with keys and digests left
+// out for debug.
 func TestRenderFallback(t *testing.T) {
-	ev := New("brand.new", Text("k", "v"), Count("n", 2), Bytes("b", 10), ObjectKey("key", "hidden"))
-	if got, want := Render("", ev, false), "brand.new k=v n=2"; got != want {
+	ev := New("brand.new", Text("k", "v"), Count("n", 2), Bytes("b", 10), Duration("d", 1500*time.Millisecond), ObjectKey("key", "hidden"), Digest("sha256", "abc"))
+	if got, want := Render("", ev, false), "brand.new k=v n=2 b=10 B d=1.5s"; got != want {
 		t.Errorf("fallback = %q, want %q", got, want)
 	}
 }

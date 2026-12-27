@@ -45,13 +45,14 @@ func (h *Handler) Handle(_ context.Context, r slog.Record) error {
 	if ev, ok := eventOf(r); ok {
 		body = Render(prefix, ev, debug)
 	} else {
-		// A plain diagnostic record — a plugin's own Debug/Warn, or the command
-		// layer's. It is rendered as it stands, with its attributes at debug.
+		// A plain diagnostic record — a plugin's own Debug/Warn/Error, or the
+		// command layer's. It is rendered as it stands; attributes appear at
+		// debug and on Warn/Error so diagnostic context is never dropped.
 		body = r.Message
 		if prefix != "" {
 			body = prefix + ": " + body
 		}
-		if debug {
+		if debug || r.Level >= slog.LevelWarn {
 			if extra := debugAttrs(r, h.attrs); extra != "" {
 				body += "  {" + extra + "}"
 			}
@@ -120,10 +121,11 @@ func prefixOf(attrs []slog.Attr) string {
 	return head
 }
 
-// debugAttrs is the machine detail of one plain record, at debug level.
+// debugAttrs is the machine detail of one plain record, at debug level or for
+// Warn/Error records.
 func debugAttrs(r slog.Record, attrs []slog.Attr) string {
 	var out []string
-	seen := map[string]bool{"kind": true, "type": true, "instance": true, "group": true, EventAttrKey: true}
+	seen := map[string]bool{}
 	add := func(a slog.Attr) {
 		if seen[a.Key] {
 			return
@@ -131,8 +133,20 @@ func debugAttrs(r slog.Record, attrs []slog.Attr) string {
 		seen[a.Key] = true
 		out = append(out, a.Key+"="+a.Value.String())
 	}
-	r.Attrs(func(a slog.Attr) bool { add(a); return true })
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key == EventAttrKey {
+			if _, ok := a.Value.Any().(Event); ok {
+				return true
+			}
+		}
+		add(a)
+		return true
+	})
 	for _, a := range attrs {
+		switch a.Key {
+		case "kind", "type", "instance", "group":
+			continue
+		}
 		add(a)
 	}
 	return strings.Join(out, ", ")

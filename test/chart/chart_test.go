@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,12 +74,19 @@ func helmBinary(t *testing.T) string {
 
 // runHelm runs one helm command in the repository root and returns its stdout,
 // or the error helm reported with its stderr. Every file the command is given
-// through `-f`/`--values` and `--set-file key=path` is read first: Go's test
-// cache only notices a changed input through the file calls the test itself
-// makes, so a render that shelled out to helm alone would report a cached pass
-// after examples/values/minimal.yaml changed.
+// through `-f`/`--values`, `--set-file key=path`, and any positional chart
+// directory is opened first: Go's test cache only notices a changed input
+// through the file calls the test itself makes, so a render that shelled out
+// to helm alone would report a cached pass after a template or values file
+// changed.
 func runHelm(t *testing.T, dir string, args ...string) (string, error) {
 	t.Helper()
+	for _, path := range chartDirInputs(dir, args) {
+		f, err := os.Open(path)
+		if err == nil {
+			_ = f.Close()
+		}
+	}
 	for _, path := range inputFiles(dir, args) {
 		if _, err := os.ReadFile(path); err != nil {
 			return "", fmt.Errorf("reading helm input %s: %w", path, err)
@@ -124,15 +132,64 @@ func inputFiles(dir string, args []string) []string {
 	return files
 }
 
+// chartDirInputs walks every positional directory argument in args (resolved
+// against dir) and returns its regular files. No sync.Once cache is kept so
+// both the repository chart tree and temporary mutated copies are recorded.
+func chartDirInputs(dir string, args []string) []string {
+	var files []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if strings.HasPrefix(arg, "-") {
+			switch arg {
+			case "-f", "--values", "--set-file", "--set", "--namespace":
+				i++
+			}
+			continue
+		}
+		path := arg
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(dir, path)
+		}
+		info, err := os.Stat(path)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(path, "Chart.yaml")); err != nil {
+			continue
+		}
+		_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && d.Type().IsRegular() {
+				files = append(files, p)
+			}
+			return nil
+		})
+	}
+	return files
+}
+
 // TestHelmInputsAreRead: the test cache tracks the files the test itself reads,
 // so runHelm must read each of its inputs. A missing file is the observable
-// case: the read fails before helm runs.
+// case: the read fails before helm runs, and chart directory files are walked.
 func TestHelmInputsAreRead(t *testing.T) {
 	root := repoRoot(t)
+	chartDir := filepath.Join(root, chartPath)
 	missing := filepath.Join(t.TempDir(), "absent.yaml")
-	_, err := runHelm(t, root, "template", releaseName, filepath.Join(root, chartPath), "-f", missing)
+	_, err := runHelm(t, root, "template", releaseName, chartDir, "-f", missing)
 	if err == nil || !strings.Contains(err.Error(), "reading helm input") {
 		t.Fatalf("runHelm with a missing -f file returned %v, want the input read to fail first", err)
+	}
+	got := chartDirInputs(root, []string{"template", "test", chartDir})
+	testDirPrefix := filepath.Join(root, "test") + string(filepath.Separator)
+	for _, p := range got {
+		if strings.HasPrefix(p, testDirPrefix) {
+			t.Errorf("chartDirInputs walked non-chart directory entry %s", p)
+		}
+	}
+	for _, rel := range []string{"Chart.yaml", "values.yaml", filepath.Join("templates", "rbac.yaml")} {
+		want := filepath.Join(chartDir, rel)
+		if !contains(got, want) {
+			t.Errorf("chartDirInputs did not include %s (got %d files)", want, len(got))
+		}
 	}
 }
 

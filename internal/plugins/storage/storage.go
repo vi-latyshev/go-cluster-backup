@@ -16,10 +16,8 @@ import (
 	"encoding/json/jsontext"
 	"fmt"
 	"io"
-	"sync"
 
 	"github.com/vi-latyshev/go-cluster-backup/internal/loader"
-	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/configuration"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/instances"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/model"
 )
@@ -128,92 +126,45 @@ type FactorySpec[C any] struct {
 	New       Factory[C]
 }
 
-// factoryEntry is the storage-owned constructor of one registered type. The
-// framework's registry keeps only the descriptor and config type; the typed
-// factory lives in this package's table, because the framework's registration
-// record has no place for a construction input.
-type factoryEntry struct {
-	build func(ctx context.Context, raw jsontext.Value, in BuildInput, d instances.Deps) (Storage, error)
-}
+// buildKey seals BuildInput so only this package can call buildKind factories.
+type buildKey struct{ in BuildInput }
 
-// factoryTables maps each factory registry to the storage factories registered
-// on it, so two independent registries in one process never share a constructor.
-// ponytail: entries are never evicted; a registry lives for the process, and the
-// only short-lived registries are test doubles inside one test binary.
-var (
-	factoryMu     sync.Mutex
-	factoryTables = map[*instances.Registry]map[string]factoryEntry{}
-)
+var buildKind = instances.NewInputKind[buildKey, Storage]("storage")
 
-func putFactory(r *instances.Registry, typ string, e factoryEntry) {
-	factoryMu.Lock()
-	defer factoryMu.Unlock()
-	if factoryTables[r] == nil {
-		factoryTables[r] = map[string]factoryEntry{}
-	}
-	factoryTables[r][typ] = e
-}
-
-func storageFactory(r *instances.Registry, typ string) (factoryEntry, bool) {
-	factoryMu.Lock()
-	defer factoryMu.Unlock()
-	e, ok := factoryTables[r][typ]
-	return e, ok
-}
-
-// Register adds one storage type to the factory registry: its descriptor,
-// config type and Example are contributed to the framework's registry, and its
-// typed factory is kept here.
+// Register adds one storage type to the factory registry.
 func Register[C any](r *instances.Registry, s FactorySpec[C]) error {
-	if err := instances.Register(r, Kind, frameworkSpec(s)); err != nil {
-		return err
-	}
-	putFactory(r, s.Type, entryFor(s))
-	return nil
+	return instances.RegisterWith(r, buildKind, inputSpec(s))
 }
 
 // AddFactory registers one storage type in a loader registry and contributes
 // its descriptor to the compiled schema — the whole body of a storage backend's
 // loader.Add apply.
 func AddFactory[C any](lr *loader.Registry, r *instances.Registry, s FactorySpec[C]) error {
-	if err := instances.AddFactory(lr, r, Kind, frameworkSpec(s)); err != nil {
-		return err
-	}
-	putFactory(r, s.Type, entryFor(s))
-	return nil
+	return instances.AddFactoryWith(lr, r, buildKind, inputSpec(s))
 }
 
-// frameworkSpec is the framework's registration record of one storage type. Its
-// New refuses: the framework's fixed signature carries no construction input, so
-// a storage constructed through the generic path is an error, never a plugin
-// without its CallParallelism.
-func frameworkSpec[C any](s FactorySpec[C]) instances.FactorySpec[C, Storage] {
-	return instances.FactorySpec[C, Storage]{
+func inputSpec[C any](s FactorySpec[C]) instances.InputFactorySpec[C, buildKey, Storage] {
+	spec := instances.InputFactorySpec[C, buildKey, Storage]{
 		Type:      s.Type,
 		Summary:   s.Summary,
 		Stability: s.Stability,
 		Binaries:  s.Binaries,
 		Example:   s.Example,
-		New: func(ctx context.Context, cfg C, d instances.Deps) (Storage, error) {
-			return nil, fmt.Errorf("storage %q (%s) was built without a construction input: construct it through storage.Build",
-				d.Instance, Kind.ID(s.Type))
-		},
 	}
+	if s.New != nil {
+		spec.New = func(ctx context.Context, cfg C, d instances.Deps, key buildKey) (Storage, error) {
+			return s.New(ctx, cfg, d, key.in)
+		}
+	}
+	return spec
 }
 
-// entryFor is the storage-owned constructor of one type: the same decode the
-// framework runs (configuration.Decode, Validate included), then the typed
-// factory with its input.
-func entryFor[C any](s FactorySpec[C]) factoryEntry {
-	return factoryEntry{
-		build: func(ctx context.Context, raw jsontext.Value, in BuildInput, d instances.Deps) (Storage, error) {
-			var cfg C
-			if err := configuration.Decode(raw, &cfg); err != nil {
-				return nil, fmt.Errorf("%s %q: %w", Kind.Name(), d.Instance, err)
-			}
-			return s.New(ctx, cfg, d, in)
-		},
+func checkBuildInput(typ string, in BuildInput, d instances.Deps) error {
+	if in.CallParallelism < 1 {
+		return fmt.Errorf("storage %q (%s): call_parallelism must be at least 1, got %d",
+			d.Instance, Kind.ID(typ), in.CallParallelism)
 	}
+	return nil
 }
 
 // Build constructs one raw storage instance. It is the raw constructor, closed
@@ -221,21 +172,19 @@ func entryFor[C any](s FactorySpec[C]) factoryEntry {
 // constructs through guard.Build and receives a Port or a guarded handle, never
 // a mutable instance it could Put or Delete through without the ledger.
 func Build(ctx context.Context, r *instances.Registry, typ string, raw jsontext.Value, in BuildInput, d instances.Deps) (Storage, error) {
-	if in.CallParallelism < 1 {
-		return nil, fmt.Errorf("storage %q (%s): call_parallelism must be at least 1, got %d",
-			d.Instance, Kind.ID(typ), in.CallParallelism)
+	if err := checkBuildInput(typ, in, d); err != nil {
+		return nil, err
 	}
-	e, ok := storageFactory(r, typ)
-	if !ok {
-		// The framework's verdict comes first: an unknown type or a config its
-		// decoder refuses is the same refusal everywhere else.
-		if err := r.Check(Kind.Name(), typ, raw); err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("storage %q (%s) has no storage factory: register it through storage.Register or storage.AddFactory",
-			d.Instance, Kind.ID(typ))
+	return instances.BuildWith(ctx, r, buildKind, typ, raw, buildKey{in: in}, d)
+}
+
+// BuildActive constructs one raw storage instance only when its plugin is active
+// in sel.
+func BuildActive(ctx context.Context, sel loader.Selection, r *instances.Registry, typ string, raw jsontext.Value, in BuildInput, d instances.Deps) (Storage, error) {
+	if err := checkBuildInput(typ, in, d); err != nil {
+		return nil, err
 	}
-	return e.build(ctx, raw, in, d)
+	return instances.BuildActiveWith(ctx, sel, r, buildKind, typ, raw, buildKey{in: in}, d)
 }
 
 var Kind = instances.NewKind[Storage]("storage")

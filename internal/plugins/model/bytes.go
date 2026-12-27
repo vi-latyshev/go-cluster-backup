@@ -28,7 +28,7 @@ func (b ByteSize) String() string {
 		unit int64
 		name string
 	}{{1 << 40, "TiB"}, {1 << 30, "GiB"}, {1 << 20, "MiB"}, {1 << 10, "KiB"}} {
-		if b%ByteSize(u.unit) == 0 {
+		if b != 0 && b%ByteSize(u.unit) == 0 {
 			return strconv.FormatInt(int64(b)/u.unit, 10) + u.name
 		}
 	}

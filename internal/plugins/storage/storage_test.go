@@ -85,8 +85,15 @@ func TestBuildRefusesAFactoryWithNoConstructionInput(t *testing.T) {
 
 	_, err := instances.Build(context.Background(), r, storage.Kind, "sample", jsontext.Value(`{"page_size": 1}`),
 		instances.Deps{Instance: "primary"})
-	if err == nil || !strings.Contains(err.Error(), "construct it through storage.Build") {
+	if err == nil || !strings.Contains(err.Error(), "requires a construction input") {
 		t.Fatalf("the framework's generic construction = %v, want it refused", err)
+	}
+
+	unsealed := instances.NewInputKind[storage.BuildInput, storage.Storage]("storage")
+	_, err = instances.BuildWith(context.Background(), r, unsealed, "sample", jsontext.Value(`{"page_size": 1}`),
+		storage.BuildInput{CallParallelism: 1}, instances.Deps{Instance: "primary"})
+	if err == nil || !strings.Contains(err.Error(), "construction input storage.BuildInput") {
+		t.Fatalf("BuildWith with unsealed BuildInput = %v, want construction input type mismatch", err)
 	}
 }
 
@@ -167,7 +174,7 @@ func TestBuildRefusesATypeRegisteredWithoutAStorageFactory(t *testing.T) {
 
 	_, err = storage.Build(context.Background(), r, "generic", jsontext.Value(`{"page_size": 1}`),
 		storage.BuildInput{CallParallelism: 1}, instances.Deps{Instance: "primary"})
-	if err == nil || !strings.Contains(err.Error(), "has no storage factory") {
+	if err == nil || !strings.Contains(err.Error(), "has no input factory") {
 		t.Fatalf("Build of a type with no storage factory = %v, want it refused", err)
 	}
 }
@@ -190,7 +197,7 @@ func TestAddFactoryContributesTheStorageDescriptor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loader.Add: %v", err)
 	}
-	descs := loader.All(lr, instances.Descriptors)
+	descs := loader.All(lr, loader.Selection{}, instances.Descriptors)
 	if len(descs) != 1 || descs[0].ID != "storage/sample" || descs[0].Kind != "storage" {
 		t.Fatalf("Descriptors = %+v, want the storage factory's one", descs)
 	}
@@ -217,5 +224,65 @@ func TestPutRequestPurposeZeroIsPayload(t *testing.T) {
 	}
 	if storage.PurposePayload == storage.PurposeMetadata {
 		t.Fatal("the payload and metadata purposes are the same value")
+	}
+}
+
+func TestRegisterRefusesNilNew(t *testing.T) {
+	r := instances.NewRegistry()
+	err := storage.Register(r, storage.FactorySpec[factoryConfig]{
+		Type: "sample",
+		New:  nil,
+	})
+	if err == nil || !strings.Contains(err.Error(), "New is nil") {
+		t.Fatalf("Register with nil New = %v, want New is nil", err)
+	}
+}
+
+func TestBuildActiveChecksSelectionAndInput(t *testing.T) {
+	var seen sampleConstruction
+	lr := loader.New()
+	r := instances.NewRegistry()
+	err := loader.Add(lr, loader.Spec{ID: "storage/sample", Summary: "a sample storage"},
+		func(lr *loader.Registry) error {
+			return storage.AddFactory(lr, r, storage.FactorySpec[factoryConfig]{
+				Type:    "sample",
+				Summary: "a sample storage",
+				New: func(ctx context.Context, cfg factoryConfig, d instances.Deps, in storage.BuildInput) (storage.Storage, error) {
+					seen = sampleConstruction{in: in, deps: d}
+					return storagetest.NewFake(), nil
+				},
+			})
+		})
+	if err != nil {
+		t.Fatalf("loader.Add: %v", err)
+	}
+
+	activeSel := loader.AllActive(lr)
+	s, err := storage.BuildActive(context.Background(), activeSel, r, "sample", jsontext.Value(`{"page_size": 2}`),
+		storage.BuildInput{CallParallelism: 3}, instances.Deps{Instance: "primary"})
+	if err != nil {
+		t.Fatalf("BuildActive (active): %v", err)
+	}
+	if s == nil {
+		t.Fatal("BuildActive (active) returned nil storage")
+	}
+	if seen.in.CallParallelism != 3 || seen.deps.Instance != "primary" {
+		t.Fatalf("BuildActive saw %+v, want call_parallelism=3 instance=primary", seen)
+	}
+
+	disabledSel, probs := loader.ResolveSelection(lr, []string{"storage/sample"})
+	if len(probs) != 0 {
+		t.Fatalf("ResolveSelection problems: %v", probs)
+	}
+	_, err = storage.BuildActive(context.Background(), disabledSel, r, "sample", jsontext.Value(`{"page_size": 2}`),
+		storage.BuildInput{CallParallelism: 1}, instances.Deps{Instance: "primary"})
+	if err == nil || !strings.Contains(err.Error(), "storage/sample: plugin is disabled") {
+		t.Fatalf("BuildActive (disabled) = %v, want plugin is disabled", err)
+	}
+
+	_, err = storage.BuildActive(context.Background(), activeSel, r, "sample", jsontext.Value(`{"page_size": 2}`),
+		storage.BuildInput{CallParallelism: 0}, instances.Deps{Instance: "primary"})
+	if err == nil || !strings.Contains(err.Error(), "call_parallelism must be at least 1, got 0") {
+		t.Fatalf("BuildActive (zero call_parallelism) = %v, want call_parallelism refused", err)
 	}
 }

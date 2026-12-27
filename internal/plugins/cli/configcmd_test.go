@@ -190,11 +190,82 @@ func TestSchemaCarriesDefaultsAndRequired(t *testing.T) {
 	if !strings.Contains(stdout, `"default": "custom"`) {
 		t.Errorf("the schema carries no default of the postgres format:\n%s", stdout)
 	}
+	props, ok := doc["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("the schema has no root properties:\n%s", stdout)
+	}
 	// The configuration has no format version: this build reads the current
 	// schema only, and a `version:` member is refused by the strict decoder.
-	if props, ok := doc["properties"].(map[string]any); ok {
-		if _, declared := props["version"]; declared {
-			t.Error("the schema still declares a format version")
+	if _, declared := props["version"]; declared {
+		t.Error("the schema still declares a format version")
+	}
+	// stage.sources carries the same oneOf alternatives and defaults as sources.
+	stage, _ := props["stage"].(map[string]any)
+	stageProps, _ := stage["properties"].(map[string]any)
+	stageSources, _ := stageProps["sources"].(map[string]any)
+	stageSourcesAdd, _ := stageSources["additionalProperties"].(map[string]any)
+	stageAlts, _ := stageSourcesAdd["oneOf"].([]any)
+	if len(stageAlts) == 0 {
+		t.Error("stage.sources has no oneOf alternatives")
+	} else {
+		hasStageDefault := false
+		for _, raw := range stageAlts {
+			alt, _ := raw.(map[string]any)
+			altProps, _ := alt["properties"].(map[string]any)
+			typeConst, _ := altProps["type"].(map[string]any)
+			if typeConst["const"] == "postgres" {
+				cfg, _ := altProps["config"].(map[string]any)
+				cfgProps, _ := cfg["properties"].(map[string]any)
+				formatProp, _ := cfgProps["format"].(map[string]any)
+				if formatProp["default"] == "custom" {
+					hasStageDefault = true
+				}
+			}
+		}
+		if !hasStageDefault {
+			t.Error("stage.sources postgres alternative does not carry default format \"custom\"")
+		}
+	}
+	// storages.*.retention keys every RunKind (scheduled, manual) with oneOf alternatives.
+	storages, _ := props["storages"].(map[string]any)
+	storagesAdd, _ := storages["additionalProperties"].(map[string]any)
+	storagesAlts, _ := storagesAdd["oneOf"].([]any)
+	if len(storagesAlts) == 0 {
+		t.Error("storages has no oneOf alternatives")
+	} else {
+		for _, raw := range storagesAlts {
+			alt, _ := raw.(map[string]any)
+			altProps, _ := alt["properties"].(map[string]any)
+			ret, _ := altProps["retention"].(map[string]any)
+			retProps, _ := ret["properties"].(map[string]any)
+			for _, kind := range []string{"scheduled", "manual"} {
+				entry, _ := retProps[kind].(map[string]any)
+				if alts, _ := entry["oneOf"].([]any); len(alts) == 0 {
+					t.Errorf("storages.*.retention.%s has no oneOf alternatives", kind)
+				}
+			}
+		}
+	}
+	// plugins.config is closed (additionalProperties: false) with partial schemas
+	// for factories, providers, and slice-of-struct `name[]` keys.
+	plugins, _ := props["plugins"].(map[string]any)
+	pluginsProps, _ := plugins["properties"].(map[string]any)
+	pluginsCfg, _ := pluginsProps["config"].(map[string]any)
+	if ap, ok := pluginsCfg["additionalProperties"].(bool); !ok || ap {
+		t.Errorf("plugins.config.additionalProperties = %v, want false", pluginsCfg["additionalProperties"])
+	}
+	pcProps, _ := pluginsCfg["properties"].(map[string]any)
+	if _, ok := pcProps["source/postgres"].(map[string]any); !ok {
+		t.Error("plugins.config is missing factory schema source/postgres")
+	}
+	if _, ok := pcProps["lifecycle"].(map[string]any); !ok {
+		t.Error("plugins.config is missing provider schema lifecycle")
+	}
+	k8sLabels, _ := pcProps["discovery/kubernetes_labels"].(map[string]any)
+	k8sProps, _ := k8sLabels["properties"].(map[string]any)
+	for _, key := range []string{"pods[]", "volumes[]"} {
+		if _, ok := k8sProps[key].(map[string]any); !ok {
+			t.Errorf("plugins.config.discovery/kubernetes_labels is missing %s", key)
 		}
 	}
 	if !strings.Contains(stdout, `"default": "20060102T150405Z"`) {
@@ -285,8 +356,7 @@ const marker = "default"
 // `/` becomes `~1`, so a member name carrying a slash stays one segment of the
 // pointer that names it.
 func escapePointerToken(token string) string {
-	token = strings.ReplaceAll(token, "~", "~0")
-	return strings.ReplaceAll(token, "/", "~1")
+	return strings.TrimPrefix(string(jsontext.Pointer("").AppendToken(token)), "/")
 }
 
 // markedPaths reads a rendered effective configuration back and returns the
@@ -592,7 +662,7 @@ func TestMarkedYAMLMarksEveryPointer(t *testing.T) {
 func TestMarkDefaultSkipsAnEmptyDocument(t *testing.T) {
 	var empty yaml.Node
 	empty.Kind = yaml.DocumentNode
-	markDefault(&empty, []string{"a"})
+	markDefault(&empty, jsontext.Pointer("/a"))
 	if empty.LineComment != "" {
 		t.Errorf("an empty document was marked")
 	}

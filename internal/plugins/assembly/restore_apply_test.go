@@ -75,7 +75,7 @@ func restoreApplyConfig(t *testing.T, apply map[string]any) map[string]any {
 		"spool_dir": t.TempDir(), "spool_reserve_bytes": 0,
 		"storage_order":      []any{"primary"},
 		"unclassified_error": "transient",
-		"retry":              map[string]any{"attempts": 1, "initial_delay": "1ms", "max_delay": "1ms", "jitter": 0},
+		"retry":              map[string]any{"attempts": 1, "initial_delay": "1ms", "max_delay": "1ms", "jitter": 0, "max_retry_after": "2m"},
 		"apply":              apply,
 	}
 	return cfg

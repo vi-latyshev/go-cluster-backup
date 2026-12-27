@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -25,6 +26,7 @@ var ErrIncompleteJoin = errors.New("lifecycle: invocation join did not complete"
 // closes it after the operation returned, so a client is never closed under code
 // that still uses it.
 type Scope struct {
+	mu         sync.Mutex
 	closers    []io.Closer
 	closed     bool
 	joinFailed bool
@@ -34,8 +36,14 @@ type Scope struct {
 func New() *Scope { return &Scope{} }
 
 // Own tracks one instance. Its Close runs in reverse construction order.
+// Calls after Close or an incomplete join are ignored without closing c.
 func (s *Scope) Own(c io.Closer) {
 	if c == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.joinFailed {
 		return
 	}
 	s.closers = append(s.closers, c)
@@ -48,15 +56,21 @@ func (s *Scope) Own(c io.Closer) {
 // goroutine. A second Close is a no-op: the invocation that built the instances
 // owns their close exactly once.
 func (s *Scope) Close(ctx context.Context) error {
+	s.mu.Lock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
 	if s.joinFailed {
+		s.mu.Unlock()
 		return ErrIncompleteJoin
 	}
 	s.closed = true
+	closers := s.closers
+	s.closers = nil
+	s.mu.Unlock()
 	var errs []error
-	for _, c := range slices.Backward(s.closers) {
+	for _, c := range slices.Backward(closers) {
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
 			break
@@ -68,7 +82,6 @@ func (s *Scope) Close(ctx context.Context) error {
 			}
 		}
 	}
-	s.closers = nil
 	return errors.Join(errs...)
 }
 
@@ -89,10 +102,18 @@ func closeWithin(ctx context.Context, c io.Closer) error {
 // JoinFailed reports whether an earlier Cancel stopped at the join phase: the
 // invocation is poisoned, and every later Close refuses instead of closing
 // instances whose users may still be running.
-func (s *Scope) JoinFailed() bool { return s.joinFailed }
+func (s *Scope) JoinFailed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.joinFailed
+}
 
 // Closed reports whether the scope has closed its instances.
-func (s *Scope) Closed() bool { return s.closed }
+func (s *Scope) Closed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
 
 // Phase names one step of the cancel sequence in diagnostics.
 type Phase string
@@ -160,7 +181,9 @@ func (s *Scope) Cancel(ctx context.Context, sh Shutdown) error {
 	}
 	sh.CancelRequests()
 	if err := sh.Join(ctx); err != nil {
+		s.mu.Lock()
 		s.joinFailed = true
+		s.mu.Unlock()
 		return &PhaseError{Phase: PhaseJoin, Err: err}
 	}
 	var errs []error

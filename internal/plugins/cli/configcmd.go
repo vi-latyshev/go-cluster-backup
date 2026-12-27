@@ -129,7 +129,7 @@ func configEffective(ctx context.Context, opts Options, reg *instances.Registry,
 	if out.err != nil {
 		return failure(stderr, opts.Program, "config effective", out.err)
 	}
-	e, problems := validateConfiguration(ctx, opts, reg, defs, *cfgPath, log, nil)
+	e, problems := validateConfigurationRaw(ctx, opts, reg, defs, *cfgPath, raw, nil, log)
 	if e != nil {
 		defer closeAssembly(ctx, e, log)
 	}
@@ -151,7 +151,7 @@ func markedYAML(doc jsontext.Value, pointers []string) ([]byte, error) {
 	// read — one key per line.
 	blockStyle(&root)
 	for _, pointer := range pointers {
-		markDefault(&root, strings.Split(strings.TrimPrefix(pointer, "/"), "/"))
+		markDefault(&root, jsontext.Pointer(pointer))
 	}
 	return yaml.Marshal(&root)
 }
@@ -186,9 +186,9 @@ func blockStyle(node *yaml.Node) {
 // emitter then drops or moves to whatever line comes next. A marked sequence is
 // therefore written in flow style, which is how a short list of a configuration
 // reads anyway.
-func markDefault(node *yaml.Node, path []string) {
+func markDefault(node *yaml.Node, pointer jsontext.Pointer) {
 	cur := node
-	for _, seg := range path {
+	for seg := range pointer.Tokens() {
 		if seg == "" {
 			continue
 		}
@@ -198,7 +198,6 @@ func markDefault(node *yaml.Node, path []string) {
 			}
 			cur = cur.Content[0]
 		}
-		seg = pointerSegment(seg)
 		var next *yaml.Node
 		switch cur.Kind {
 		case yaml.MappingNode:
@@ -222,13 +221,4 @@ func markDefault(node *yaml.Node, path []string) {
 		cur.Style = yaml.FlowStyle
 	}
 	cur.LineComment = "default"
-}
-
-// pointerSegment decodes one RFC 6901 reference token: `~1` is a `/` and `~0` a
-// `~` in the member name it names. Plugin and instance IDs carry `/`, so a
-// pointer that did not escape them could not address the settings block of any
-// factory.
-func pointerSegment(token string) string {
-	token = strings.ReplaceAll(token, "~1", "/")
-	return strings.ReplaceAll(token, "~0", "~")
 }

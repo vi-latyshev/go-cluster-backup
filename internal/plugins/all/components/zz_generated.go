@@ -69,7 +69,7 @@ import (
 // factories.
 func Compose(r *loader.Registry, factories *instances.Registry) error {
 	if err := loader.SetImports(r, loader.Imports{
-		"assembly":                     {"catalog", "configuration", "discovery", "execution", "instances", "inventory", "layout", "lifecycle", "model", "must", "notifier", "pipeline", "planning", "processor", "protection", "reporting", "retention", "source", "storage", "storage-guard", "workflow-backup", "workflow-restore", "workflow/stage"},
+		"assembly":                     {"catalog", "configuration", "discovery", "errors", "execution", "instances", "inventory", "layout", "lifecycle", "model", "must", "notifier", "pipeline", "planning", "processor", "protection", "reporting", "retention", "source", "storage", "storage-guard", "workflow-backup", "workflow-restore", "workflow-stage"},
 		"catalog":                      {"instances", "model"},
 		"catalog/kubernetes_configmap": {"catalog", "configuration", "errors", "instances", "kubeapi", "model", "must"},
 		"cli":                          {"assembly", "configuration", "errors", "human", "instances", "inventory", "lifecycle", "model", "must", "planning", "source", "storage", "storage-guard", "workflow-backup", "workflow-restore"},
@@ -107,7 +107,7 @@ func Compose(r *loader.Registry, factories *instances.Registry) error {
 		"source/redis":                 {"configuration", "errors", "extcmd", "instances", "io", "model", "source"},
 		"source/sqlite":                {"configuration", "errors", "extcmd", "instances", "io", "model", "source", "sqlitecopy"},
 		"source/staged":                {"errors", "instances", "io", "model", "source"},
-		"storage":                      {"configuration", "instances", "model"},
+		"storage":                      {"instances", "model"},
 		"storage-guard":                {"errors", "instances", "model", "storage"},
 		"storage/local":                {"errors", "instances", "io", "model", "storage"},
 		"storage/s3":                   {"configuration", "errors", "instances", "model", "storage"},
@@ -116,7 +116,7 @@ func Compose(r *loader.Registry, factories *instances.Registry) error {
 		"treewalk":                     {"errors"},
 		"workflow-backup":              {"catalog", "discovery", "errors", "execution", "human", "instances", "inventory", "layout", "lifecycle", "model", "notifier", "pipeline", "planning", "processor", "protection", "reporting", "retention", "source", "spool", "storage", "storage-guard", "transfer"},
 		"workflow-restore":             {"errors", "execution", "human", "inventory", "io", "layout", "model", "pipeline", "processor", "source", "spool", "storage", "storage-guard"},
-		"workflow/stage":               {"errors", "execution", "human", "model", "pipeline", "planning", "source"},
+		"workflow-stage":               {"errors", "execution", "human", "model", "pipeline", "planning", "source"},
 	}); err != nil {
 		return err
 	}

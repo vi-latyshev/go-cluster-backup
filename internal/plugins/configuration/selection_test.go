@@ -55,10 +55,10 @@ func pluginsWith(bundles []string, disabled []string) *Plugins {
 }
 
 // TestC6_ResolveAppliesTheLocalOnlyBundle: the one resolver turns the shipped
-// bundle into the effective set, records it on the loader and reports nothing.
+// bundle into the effective set and reports nothing.
 func TestC6_ResolveAppliesTheLocalOnlyBundle(t *testing.T) {
 	lr := c6Loader(t)
-	active, errs := Resolve(&Config{Plugins: pluginsWith([]string{"local-only"}, nil)}, lr)
+	sel, errs := Resolve(&Config{Plugins: pluginsWith([]string{"local-only"}, nil)}, lr)
 	if len(errs) != 0 {
 		t.Fatalf("Resolve = %v, want no problems", errs)
 	}
@@ -70,14 +70,16 @@ func TestC6_ResolveAppliesTheLocalOnlyBundle(t *testing.T) {
 		"model":               true,
 		"workflow-backup":     true,
 	} {
-		if got := active.Enabled(id); got != want {
+		if got := sel.Active(id); got != want {
 			t.Errorf("Resolve left %s active=%v, want %v", id, got, want)
 		}
 	}
-	// The effective set is the loader's own: a second reader agrees.
-	for _, id := range loader.ActiveIDs(lr) {
-		if !active.Enabled(id) {
-			t.Errorf("the resolved Active lacks the loader's active plugin %s", id)
+	if problems := sel.Problems(); len(problems) != 0 {
+		t.Errorf("Resolve selection recorded problems: %v", problems)
+	}
+	for _, id := range sel.ActiveIDs() {
+		if !sel.Active(id) {
+			t.Errorf("sel.ActiveIDs includes inactive plugin %s", id)
 		}
 	}
 }
@@ -86,13 +88,13 @@ func TestC6_ResolveAppliesTheLocalOnlyBundle(t *testing.T) {
 // compile is an error, and the refused entry never narrows the set.
 func TestC6_ResolveRefusesUnknownSelections(t *testing.T) {
 	lr := c6Loader(t)
-	active, errs := Resolve(&Config{Plugins: pluginsWith([]string{"nope"}, []string{"storage/ghost"})}, lr)
+	sel, errs := Resolve(&Config{Plugins: pluginsWith([]string{"nope"}, []string{"storage/ghost"})}, lr)
 	for _, want := range []string{"unknown bundle \"nope\"", "unknown plugin \"storage/ghost\""} {
 		if !anyErrHas(errs, want) {
 			t.Errorf("Resolve does not report %q: %v", want, errs)
 		}
 	}
-	if !active.Enabled("storage/s3") {
+	if !sel.Active("storage/s3") {
 		t.Error("a refused selection narrowed the active set")
 	}
 }
@@ -102,7 +104,7 @@ func TestC6_ResolveRefusesUnknownSelections(t *testing.T) {
 // loader refuses both before any command runs.
 func TestC6_ResolveRefusesFloorAndLibraryDisables(t *testing.T) {
 	lr := c6Loader(t)
-	active, errs := Resolve(&Config{Plugins: pluginsWith(nil, []string{"workflow-backup", "model"})}, lr)
+	sel, errs := Resolve(&Config{Plugins: pluginsWith(nil, []string{"workflow-backup", "model"})}, lr)
 	if !anyErrHas(errs, "floor plugin \"workflow-backup\" cannot be disabled") {
 		t.Errorf("Resolve does not refuse the floor disable: %v", errs)
 	}
@@ -110,7 +112,7 @@ func TestC6_ResolveRefusesFloorAndLibraryDisables(t *testing.T) {
 		t.Errorf("Resolve does not refuse the library disable: %v", errs)
 	}
 	for _, id := range []string{"workflow-backup", "model"} {
-		if !active.Enabled(id) {
+		if !sel.Active(id) {
 			t.Errorf("the refused disable left %s off", id)
 		}
 	}
@@ -124,9 +126,9 @@ func TestC6_ResolveWithoutALoader(t *testing.T) {
 	}
 	// A configuration without a plugins root enables everything the build
 	// compiled, once a registry is present.
-	active, errs := Resolve(&Config{}, c6Loader(t))
-	if len(errs) != 0 || !active.Enabled("storage/s3") {
-		t.Fatalf("Resolve of a plugins-less config = (%v, %v)", active, errs)
+	sel, errs := Resolve(&Config{}, c6Loader(t))
+	if len(errs) != 0 || !sel.Active("storage/s3") {
+		t.Fatalf("Resolve of a plugins-less config = (%v, %v)", sel, errs)
 	}
 }
 
@@ -145,10 +147,10 @@ func TestC6_RolesFromAndCheckRoles(t *testing.T) {
 	if RolesFrom(nil) != nil {
 		t.Error("RolesFrom(nil) is not nil")
 	}
-	if errs := (&Config{Run: &RunConfig{}}).CheckRoles(ActiveFrom(nil), roles); !anyErrHas(errs, `the "backup-job" role`) {
+	if errs := (&Config{Run: &RunConfig{}}).CheckRoles(loader.Selection{}, roles); !anyErrHas(errs, `the "backup-job" role`) {
 		t.Fatalf("CheckRoles with no active provider = %v, want the role refused", errs)
 	}
-	if errs := (&Config{Run: &RunConfig{}}).CheckRoles(ActiveFrom(loader.ActiveIDs(lr)), roles); len(errs) != 0 {
+	if errs := (&Config{Run: &RunConfig{}}).CheckRoles(loader.AllActive(lr), roles); len(errs) != 0 {
 		t.Fatalf("CheckRoles with the compiled set active = %v", errs)
 	}
 }
@@ -158,7 +160,7 @@ func TestC6_RolesFromAndCheckRoles(t *testing.T) {
 // and the shipped bundle disables exactly the two remote storages.
 func TestC6_AddBundleRegistersTheCompiledTable(t *testing.T) {
 	lr := c6Loader(t)
-	bundles := loader.All(lr, Bundles)
+	bundles := loader.All(lr, loader.Selection{}, Bundles)
 	if len(bundles) != 1 || bundles[0].Name != "local-only" {
 		t.Fatalf("the compiled bundle table = %+v", bundles)
 	}
@@ -172,7 +174,7 @@ func TestC6_AddBundleRegistersTheCompiledTable(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AddBundle: %v", err)
 	}
-	if problems := loader.Health(lr); !containsProblem(problems, "declared twice") {
+	if problems := loader.Health(lr, loader.AllActive(lr)); !containsProblem(problems, "declared twice") {
 		t.Fatalf("loader.Health = %v, want the duplicate bundle named", problems)
 	}
 }

@@ -260,13 +260,71 @@ type closingOK struct{}
 
 func (closingOK) Close(context.Context) error { return nil }
 
+type recordingCloser struct {
+	closeCtx context.Context
+	closeErr error
+	called   bool
+}
+
+func (c *recordingCloser) Close(ctx context.Context) error {
+	c.called = true
+	c.closeCtx = ctx
+	c.closeErr = ctx.Err()
+	return nil
+}
+
+type scopedRecordingCloser struct {
+	recordingCloser
+	gotParentErr error
+	scopedCtx    context.Context
+	cancelCalled bool
+}
+
+func (c *scopedRecordingCloser) CloseContext(parent context.Context) (context.Context, context.CancelFunc) {
+	c.gotParentErr = parent.Err()
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	c.scopedCtx = ctx
+	return ctx, func() {
+		c.cancelCalled = true
+		cancel()
+	}
+}
+
+// TestCloseAssemblyDetachesCanceledContext: closing still runs with a live
+// context after SIGTERM cancels ctx, both for a closer that supplies its own
+// CloseContext and for a plain closer falling back to WithoutCancel.
+func TestCloseAssemblyDetachesCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	log := slog.New(human.NewHandler(&strings.Builder{}, slog.LevelInfo))
+
+	plain := &recordingCloser{}
+	closeAssembly(ctx, plain, log)
+	if !plain.called || plain.closeErr != nil {
+		t.Fatalf("plain closer: called=%v ctx.Err()=%v, want called=true err=nil", plain.called, plain.closeErr)
+	}
+
+	scoped := &scopedRecordingCloser{}
+	closeAssembly(ctx, scoped, log)
+	if !errors.Is(scoped.gotParentErr, context.Canceled) {
+		t.Errorf("scoped CloseContext parent err = %v, want %v", scoped.gotParentErr, context.Canceled)
+	}
+	if !scoped.called || scoped.closeErr != nil || scoped.closeCtx != scoped.scopedCtx {
+		t.Fatalf("scoped closer: called=%v ctx.Err()=%v sameCtx=%v, want called=true err=nil sameCtx=true",
+			scoped.called, scoped.closeErr, scoped.closeCtx == scoped.scopedCtx)
+	}
+	if !scoped.cancelCalled {
+		t.Errorf("scoped closer: cancel func was not called")
+	}
+}
+
 // hostOptions is the distribution the role tests register: the real generic
 // plugins and the embedded defaults, so a role's command answers like production.
 func hostOptions() Options {
 	return Options{Program: "backup", Factories: distribution(), Defaults: [][]byte{defaults.Defaults}}
 }
 
-// selectorFunc is a loader.Selection provider a test drives.
+// selectorFunc is a loader.SelectorService provider a test drives.
 type selectorFunc func(context.Context) ([]string, error)
 
 func (f selectorFunc) Disabled(ctx context.Context) ([]string, error) { return f(ctx) }
@@ -357,7 +415,7 @@ func TestDisabledRoleRefuses(t *testing.T) {
 			return err
 		}
 		return loader.Add(r, loader.Spec{ID: "test.selection"}, func(lr *loader.Registry) error {
-			return loader.Provide[loader.Selector](lr, loader.Selection, selectorFunc(func(context.Context) ([]string, error) {
+			return loader.Provide[loader.Selector](lr, loader.SelectorService, selectorFunc(func(context.Context) ([]string, error) {
 				return []string{Spec.ID}, nil
 			}))
 		})
@@ -410,7 +468,7 @@ func TestApplyRegistersRolesOnlyInsideTheComposedPlugin(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Apply inside the composed plugin: %v", err)
 	}
-	if !loader.Active(lr, Spec.ID) {
+	if !loader.AllActive(lr).Active(Spec.ID) {
 		t.Fatalf("the host plugin is not registered")
 	}
 	if err := Apply(loader.New(), factories); err == nil || !strings.Contains(err.Error(), "outside Add") {
@@ -453,5 +511,37 @@ func TestOperationalRoleFailsClosedOnHealth(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "go-cluster-backup — the service's defaults") {
 		t.Errorf("the diagnostic role did not answer through the command layer:\n%s", stdout.String())
+	}
+}
+
+// TestSelectionFailureReachesPluginsCheckAndDoctor: a SelectorService failure
+// from loader.Main travels in Session.Selection into both diagnostic commands.
+func TestSelectionFailureReachesPluginsCheckAndDoctor(t *testing.T) {
+	register := func(r *loader.Registry) error {
+		if err := AddHost(r, hostOptions()); err != nil {
+			return err
+		}
+		return loader.Add(r, loader.Spec{ID: "test.selection"}, func(lr *loader.Registry) error {
+			return loader.Provide[loader.Selector](lr, loader.SelectorService, selectorFunc(func(context.Context) ([]string, error) {
+				return nil, errors.New("selector boom")
+			}))
+		})
+	}
+	for _, args := range [][]string{
+		{RoleCLI, "plugins", "check"},
+		{RoleCLI, "doctor"},
+	} {
+		t.Run(strings.Join(args[1:], " "), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := loader.Main(context.Background(), loader.Options{
+				Register: register, Args: args, Stdout: &stdout, Stderr: &stderr,
+			})
+			if code != exitFailure {
+				t.Fatalf("exit %d, want %d\nstdout: %s\nstderr: %s", code, exitFailure, stdout.String(), stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "selector boom") {
+				t.Errorf("stderr does not report the selection error:\n%s", stderr.String())
+			}
+		})
 	}
 }

@@ -235,17 +235,15 @@ func TestR9_M20_SelectionRulesAreOneDefinition(t *testing.T) {
 			if effects := SelectionEffects(validBundles, validDisabled, table); !slices.Equal(effects, SelectionEffects(nBundles, nDisabled, table)) {
 				t.Fatalf("the two paths select differently: %v vs %v", effects, SelectionEffects(nBundles, nDisabled, table))
 			}
-			// Select applies through the same definition: its active set is the
-			// compiled set minus the effects.
-			active, selErrs := normal.Select(compiled, table)
+			// Select applies through the same definition: its disabled list
+			// matches the effects.
+			gotOff, selErrs := normal.Select(compiled, table)
 			if len(selErrs) != len(errs) {
 				t.Fatalf("Select = %v, the definition = %v", selErrs, errs)
 			}
 			off := SelectionEffects(validBundles, validDisabled, table)
-			for _, id := range compiled {
-				if got, want := active.Enabled(id), !slices.Contains(off, id); got != want {
-					t.Errorf("Select left %s active=%v, want %v", id, got, want)
-				}
+			if !slices.Equal(gotOff, off) {
+				t.Errorf("Select disabled %v, want %v", gotOff, off)
 			}
 		})
 	}

@@ -41,7 +41,7 @@ func (s *suiteSource) CheckBinaries(context.Context) error {
 // fact is then unknown, and the run — which asks again — reports it.
 type describeFailingProcessor struct{ fakeProcessor }
 
-func (describeFailingProcessor) Describe(context.Context) (processor.ProcessorTraits, error) {
+func (*describeFailingProcessor) Describe(context.Context) (processor.ProcessorTraits, error) {
 	return processor.ProcessorTraits{}, errors.New("no static traits")
 }
 

@@ -50,6 +50,17 @@ func ID(kind, typ string) string { return kind + "/" + typ }
 // ID returns the stable identity of this kind's contribution under typ.
 func (k Kind[T]) ID(typ string) string { return ID(k.name, typ) }
 
+// InputKind is a typed seam token for factories that receive a construction input In.
+type InputKind[In, T any] struct{ name string }
+
+func NewInputKind[In, T any](name string) InputKind[In, T] { return InputKind[In, T]{name: name} }
+
+// Name returns the kind's name as it appears in error messages and descriptors.
+func (k InputKind[In, T]) Name() string { return k.name }
+
+// ID returns the stable identity of this kind's contribution under typ.
+func (k InputKind[In, T]) ID(typ string) string { return ID(k.name, typ) }
+
 type Stability string
 
 const (
@@ -84,6 +95,18 @@ type FactorySpec[C any, T any] struct {
 	Rules   configuration.RuleExtractor
 	Example []byte
 	New     func(ctx context.Context, cfg C, deps Deps) (T, error)
+}
+
+// InputFactorySpec describes one plugin type whose constructor receives a typed
+// construction input In in addition to its config and Deps.
+type InputFactorySpec[C, In, T any] struct {
+	Type      string
+	Summary   string
+	Stability Stability
+	Binaries  []string
+	Rules     configuration.RuleExtractor
+	Example   []byte
+	New       func(ctx context.Context, cfg C, d Deps, in In) (T, error)
 }
 
 // Field describes one config member. Required is the classification the
@@ -138,11 +161,12 @@ type CheckBinaries interface {
 }
 
 type entry struct {
-	desc  Descriptor
-	cfg   reflect.Type // C, for CheckShape: the type the config decodes into
-	check func(raw jsontext.Value) error
-	rules configuration.RuleExtractor
-	build func(ctx context.Context, raw jsontext.Value, d Deps) (any, error)
+	desc      Descriptor
+	cfg       reflect.Type // C, for CheckShape: the type the config decodes into
+	check     func(raw jsontext.Value) error
+	rules     configuration.RuleExtractor
+	build     func(ctx context.Context, raw jsontext.Value, d Deps) (any, error)
+	buildWith func(ctx context.Context, raw jsontext.Value, in any, d Deps) (any, error)
 }
 
 // Registry is the compiled factory and provider schema of one process: every
@@ -172,45 +196,89 @@ func Register[C, T any](r *Registry, k Kind[T], s FactorySpec[C, T]) error {
 // registration mechanics exist once, and AddFactory contributes exactly the
 // descriptor the entry holds.
 func register[C, T any](r *Registry, k Kind[T], s FactorySpec[C, T]) (Descriptor, error) {
-	if k.name == "" {
-		return Descriptor{}, errors.New("plugin: kind name is empty")
-	}
-	if !typeNameRe().MatchString(s.Type) {
-		return Descriptor{}, fmt.Errorf("plugin %s: type %q must match %s", k.name, s.Type, typeNameRe())
-	}
-	if s.New == nil {
-		return Descriptor{}, fmt.Errorf("plugin %s: New is nil", k.ID(s.Type))
-	}
-	if _, dup := r.kinds[k.name][s.Type]; dup {
-		return Descriptor{}, fmt.Errorf("plugin %s registered twice", k.ID(s.Type))
-	}
-	decode := func(raw jsontext.Value) (C, error) {
-		var cfg C
-		return cfg, configuration.Decode(raw, &cfg)
-	}
-	if s.Example != nil {
-		if _, err := decode(s.Example); err != nil {
-			return Descriptor{}, fmt.Errorf("plugin %s: Example does not decode: %w", k.ID(s.Type), err)
-		}
-	}
-	desc := Descriptor{ID: k.ID(s.Type), Kind: k.name, Type: s.Type, Summary: s.Summary, Stability: s.Stability,
-		Binaries: s.Binaries, Fields: fields(reflect.TypeFor[C]()), Example: s.Example}
-	if r.kinds[k.name] == nil {
-		r.kinds[k.name] = map[string]entry{}
-	}
-	r.kinds[k.name][s.Type] = entry{
-		desc:  desc,
-		cfg:   reflect.TypeFor[C](),
-		check: func(raw jsontext.Value) error { _, err := decode(raw); return err },
-		rules: s.Rules,
-		build: func(ctx context.Context, raw jsontext.Value, d Deps) (any, error) {
+	m := specMeta{typ: s.Type, summary: s.Summary, stability: s.Stability,
+		binaries: s.Binaries, rules: s.Rules, example: s.Example}
+	return registerEntry[C](r, k.name, m, s.New != nil, func(decode func(jsontext.Value) (C, error), e *entry) {
+		e.build = func(ctx context.Context, raw jsontext.Value, d Deps) (any, error) {
 			cfg, err := decode(raw)
 			if err != nil {
 				return nil, err
 			}
 			return s.New(ctx, cfg, d)
-		},
+		}
+	})
+}
+
+// RegisterWith adds one typed-input plugin type to the registry.
+func RegisterWith[C, In, T any](r *Registry, k InputKind[In, T], s InputFactorySpec[C, In, T]) error {
+	_, err := registerWith(r, k, s)
+	return err
+}
+
+func registerWith[C, In, T any](r *Registry, k InputKind[In, T], s InputFactorySpec[C, In, T]) (Descriptor, error) {
+	m := specMeta{typ: s.Type, summary: s.Summary, stability: s.Stability,
+		binaries: s.Binaries, rules: s.Rules, example: s.Example}
+	return registerEntry[C](r, k.name, m, s.New != nil, func(decode func(jsontext.Value) (C, error), e *entry) {
+		e.buildWith = func(ctx context.Context, raw jsontext.Value, in any, d Deps) (any, error) {
+			typedIn, ok := in.(In)
+			if !ok {
+				var want In
+				return nil, fmt.Errorf("construction input %T, want %T", in, want)
+			}
+			cfg, err := decode(raw)
+			if err != nil {
+				return nil, err
+			}
+			return s.New(ctx, cfg, d, typedIn)
+		}
+	})
+}
+
+type specMeta struct {
+	typ       string
+	summary   string
+	stability Stability
+	binaries  []string
+	rules     configuration.RuleExtractor
+	example   []byte
+}
+
+func registerEntry[C any](r *Registry, kind string, m specMeta, newPresent bool,
+	setBuilders func(decode func(jsontext.Value) (C, error), e *entry)) (Descriptor, error) {
+	if kind == "" {
+		return Descriptor{}, errors.New("plugin: kind name is empty")
 	}
+	if !typeNameRe().MatchString(m.typ) {
+		return Descriptor{}, fmt.Errorf("plugin %s: type %q must match %s", kind, m.typ, typeNameRe())
+	}
+	if !newPresent {
+		return Descriptor{}, fmt.Errorf("plugin %s: New is nil", ID(kind, m.typ))
+	}
+	if _, dup := r.kinds[kind][m.typ]; dup {
+		return Descriptor{}, fmt.Errorf("plugin %s registered twice", ID(kind, m.typ))
+	}
+	decode := func(raw jsontext.Value) (C, error) {
+		var cfg C
+		return cfg, configuration.Decode(raw, &cfg)
+	}
+	if m.example != nil {
+		if _, err := decode(m.example); err != nil {
+			return Descriptor{}, fmt.Errorf("plugin %s: Example does not decode: %w", ID(kind, m.typ), err)
+		}
+	}
+	desc := Descriptor{ID: ID(kind, m.typ), Kind: kind, Type: m.typ, Summary: m.summary, Stability: m.stability,
+		Binaries: m.binaries, Fields: fields(reflect.TypeFor[C]()), Example: m.example}
+	e := entry{
+		desc:  desc,
+		cfg:   reflect.TypeFor[C](),
+		check: func(raw jsontext.Value) error { _, err := decode(raw); return err },
+		rules: m.rules,
+	}
+	setBuilders(decode, &e)
+	if r.kinds[kind] == nil {
+		r.kinds[kind] = map[string]entry{}
+	}
+	r.kinds[kind][m.typ] = e
 	return desc, nil
 }
 
@@ -235,11 +303,35 @@ func (r *Registry) BuildAny(ctx context.Context, kind, typ string, raw jsontext.
 	if !ok {
 		return nil, r.unknown(kind, typ)
 	}
+	if e.build == nil {
+		return nil, fmt.Errorf("%s %q (%s) requires a construction input", kind, d.Instance, ID(kind, typ))
+	}
 	v, err := e.build(ctx, raw, d)
 	if err != nil {
 		return nil, fmt.Errorf("%s %q: %w", kind, d.Instance, err)
 	}
 	return v, nil
+}
+
+// BuildWith decodes one instance config and constructs its plugin with a typed construction input.
+func BuildWith[In, T any](ctx context.Context, r *Registry, k InputKind[In, T], typ string, raw jsontext.Value, in In, d Deps) (T, error) {
+	var zero T
+	e, ok := r.kinds[k.name][typ]
+	if !ok {
+		return zero, r.unknown(k.name, typ)
+	}
+	if e.buildWith == nil {
+		return zero, fmt.Errorf("%s %q (%s) has no input factory", k.name, d.Instance, k.ID(typ))
+	}
+	v, err := e.buildWith(ctx, raw, in, d)
+	if err != nil {
+		return zero, fmt.Errorf("%s %q: %w", k.name, d.Instance, err)
+	}
+	t, ok := v.(T)
+	if !ok { // an InputKind carries only its name: another token of the same name reaches this entry
+		return zero, fmt.Errorf("%s %q: constructed %T, want %T", k.name, typ, v, zero)
+	}
+	return t, nil
 }
 
 // Check decodes and validates a config without constructing the plugin: the whole
@@ -297,6 +389,16 @@ func (r *Registry) ProviderConfigType(id string) (reflect.Type, bool) {
 	return t, ok
 }
 
+// ProviderIDs lists the registered stable-ID providers, sorted.
+func (r *Registry) ProviderIDs() []string {
+	ids := make([]string, 0, len(r.providers))
+	for id := range r.providers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
 func (r *Registry) unknown(kind, typ string) error {
 	return fmt.Errorf("unknown %s type %q (known: %s)", kind, typ, strings.Join(r.types(kind), ", "))
 }
@@ -351,7 +453,7 @@ func (r *Registry) Binaries(kind, typ string) []string {
 // as reflect prints it — a deployment reads the same name in `plugins describe`
 // and `schema`, and there is no second spelling to drift from it.
 func fields(t reflect.Type) []Field {
-	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice {
+	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Map {
 		t = t.Elem()
 	}
 	if t.Kind() != reflect.Struct {

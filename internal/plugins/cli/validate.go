@@ -88,7 +88,7 @@ func validateCommand(ctx context.Context, opts Options, reg *instances.Registry,
 	// and the diagnostics only the compiled set can judge — a selection naming
 	// an unknown plugin, a rule whose source the selection disables. The assembly
 	// built here is what --preflight reuses, so every plugin is constructed once.
-	e, problems := validateConfiguration(ctx, opts, reg, defs, *cfgPath, log, graceFlag)
+	e, problems := validateConfiguration(ctx, opts, reg, defs, *cfgPath, graceFlag, log)
 	if e != nil {
 		defer closeAssembly(ctx, e, log)
 	}
@@ -172,12 +172,28 @@ func validateCommand(ctx context.Context, opts Options, reg *instances.Registry,
 // returned when it could be built, so --preflight reuses it instead of
 // constructing every plugin a second time; the assembly itself never short-
 // circuits one error class at the expense of another.
-func validateConfiguration(ctx context.Context, opts Options, reg *instances.Registry, defs *configuration.Defaults, path string, log *slog.Logger, graceSeconds *int) (*assembly.Assembly, []error) {
+func validateConfiguration(ctx context.Context, opts Options, reg *instances.Registry, defs *configuration.Defaults, path string, graceSeconds *int, log *slog.Logger) (*assembly.Assembly, []error) {
+	raw, err := configuration.ReadConfig(path)
+	if err != nil {
+		return nil, append(loaderProblems(opts.Loader, baseSelection(opts.Loader, opts.Selection)), err)
+	}
+	return validateConfigurationRaw(ctx, opts, reg, defs, path, raw, graceSeconds, log)
+}
+
+func validateConfigurationRaw(ctx context.Context, opts Options, reg *instances.Registry, defs *configuration.Defaults, path string, raw jsontext.Value, graceSeconds *int, log *slog.Logger) (*assembly.Assembly, []error) {
+	e, err := buildAssembly(ctx, opts, defs, path, raw, log)
+	sel := baseSelection(opts.Loader, opts.Selection)
+	var problems []error
+	if e != nil {
+		for _, p := range opts.Selection.Problems() {
+			problems = append(problems, errors.New(p))
+		}
+		sel = e.Selection()
+	}
 	// The build's own problems come first: a floor, Requires or cycle problem is
 	// the same answer `plugins check` and `doctor` give, and validate reads it
-	// from the same validator rather than deciding it again.
-	problems := validator{lr: opts.Loader}.problems()
-	e, err := openAssembly(ctx, opts, defs, path, log)
+	// from the same health check rather than deciding it again.
+	problems = append(problems, loaderProblems(opts.Loader, sel)...)
 	if err != nil {
 		problems = append(problems, err)
 	}
@@ -185,21 +201,18 @@ func validateConfiguration(ctx context.Context, opts Options, reg *instances.Reg
 	// assembly: when the assembly refuses, the pure merge still yields the
 	// document it needs. Its merge problems are already in the assembly's
 	// aggregated answer and are not repeated here.
-	var effective jsontext.Value
-	if e != nil {
-		effective, _ = e.EffectiveConfig()
-	} else if raw, err := configuration.ReadConfig(path); err == nil {
-		if m, _, _ := defs.Merge(reg, raw); len(m) > 0 {
+	if graceSeconds != nil {
+		var effective jsontext.Value
+		if e != nil {
+			effective, _ = e.EffectiveConfig()
+		} else if m, _, _ := defs.Merge(reg, raw); len(m) > 0 {
 			effective = m
 		}
-	}
-	if len(effective) > 0 {
-		var cfg configuration.Config
-		if err := configuration.Decode(effective, &cfg); err == nil {
-			if e != nil {
-				problems = append(problems, configDiagnostics(opts, reg, &cfg)...)
+		if len(effective) > 0 {
+			var cfg configuration.Config
+			if err := configuration.Decode(effective, &cfg); err == nil {
+				problems = append(problems, graceProblems(&cfg, graceSeconds)...)
 			}
-			problems = append(problems, graceProblems(&cfg, graceSeconds)...)
 		}
 	}
 	return e, problems

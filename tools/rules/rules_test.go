@@ -210,6 +210,29 @@ const stray = "thing/backend"
 			t.Fatalf("findings = %v", findings)
 		}
 	})
+	t.Run("non-factory Spec.ID with slash", func(t *testing.T) {
+		scanned := mustScan(t, map[string]string{
+			"internal/plugins/workflow/stage/plugin.go": `package stage
+
+import "example.test/app/internal/loader"
+
+var Spec = loader.Spec{ID: "workflow/stage", Summary: "stage"}
+`,
+			"internal/plugins/workflow/ok/plugin.go": `package ok
+
+import "example.test/app/internal/loader"
+
+var Spec = loader.Spec{ID: "workflow-stage", Summary: "ok"}
+`,
+		})
+		findings := ruleFactoryIDs(scanned, nil)
+		if len(findings) != 1 || !strings.Contains(findings[0], `non-factory plugin ID "workflow/stage" must not contain '/'`) {
+			t.Fatalf("findings = %v", findings)
+		}
+		if !strings.Contains(findings[0], "internal/plugins/workflow/stage/plugin.go") {
+			t.Fatalf("the finding must name the spec file: %q", findings[0])
+		}
+	})
 }
 
 // TestLoaderPurityRule proves the kernel names no feature: ids, kinds, roles and
@@ -478,6 +501,7 @@ func helper() int { return 1 }
 var (
 	okError       = errors.New("x")
 	okKind        = instances.NewKind[thing.Thing]("local")
+	okInputKind   = instances.NewInputKind[int, thing.Thing]("local")
 	okOnce        = sync.OnceValue(func() int { return 1 })
 	okOnceValues  = sync.OnceValues(func() (int, error) { return 1, nil })
 	okTypeFor     = reflect.TypeFor[int]()

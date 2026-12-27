@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 
 	"encoding/json/jsontext"
 
+	"github.com/vi-latyshev/go-cluster-backup/internal/loader"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/model"
 )
 
@@ -89,7 +91,7 @@ func ExtractRules(schema Schema, discoveries map[string]Instance) (map[string][]
 		}
 		rules, err := hook.RuleSources(string(KindDiscovery), entry.Type, entry.Config)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("/discoveries/%s/config: reading the rules: %w", name, err))
+			errs = append(errs, fmt.Errorf("%s: reading the rules: %w", Pointer("discoveries", name, "config"), err))
 			continue
 		}
 		out[name] = rules
@@ -104,12 +106,12 @@ func ExtractRules(schema Schema, discoveries map[string]Instance) (map[string][]
 // are not evaluated and templates are not rendered; shapes, names and routing
 // are. Every failure of every rule is returned, so one validate pass reports
 // them all.
-func CheckRules(schema Schema, active Active, cfg *Config) []error {
+func CheckRules(schema Schema, sel loader.Selection, cfg *Config) []error {
 	byDiscovery, errs := ExtractRules(schema, cfg.Discoveries)
 	for _, name := range sortedKeys(byDiscovery) {
-		prefix := ptr("/discoveries", name)
+		prefix := Pointer("discoveries", name, "config")
 		for _, rs := range byDiscovery[name] {
-			errs = append(errs, checkRule(schema, active, cfg, prefix, rs)...)
+			errs = append(errs, checkRule(schema, sel, cfg, prefix, rs)...)
 		}
 	}
 	return errs
@@ -117,7 +119,7 @@ func CheckRules(schema Schema, active Active, cfg *Config) []error {
 
 // checkRule is one rule's offline check against the compiled schema, the active
 // selection and the declared processors.
-func checkRule(schema Schema, active Active, cfg *Config, prefix string, rs RuleSource) []error {
+func checkRule(schema Schema, sel loader.Selection, cfg *Config, prefix string, rs RuleSource) []error {
 	var errs []error
 	rulePath := prefix + rs.Path
 	if rs.Type != "" {
@@ -125,7 +127,7 @@ func checkRule(schema Schema, active Active, cfg *Config, prefix string, rs Rule
 		switch {
 		case !slices.Contains(known, rs.Type):
 			errs = append(errs, fmt.Errorf("%s: unknown source type %q (known: %v)", rulePath, rs.Type, known))
-		case !active.Enabled(ID(KindSource, rs.Type)):
+		case !sel.IsZero() && !sel.Active(ID(KindSource, rs.Type)):
 			errs = append(errs, fmt.Errorf("%s: source type %q is disabled by the plugin selection; this rule can never produce a source", rulePath, rs.Type))
 		default:
 			if err := schema.CheckShape(string(KindSource), rs.Type, rs.Config, prefix+rs.ConfigPath); err != nil {
@@ -144,12 +146,13 @@ func checkRule(schema Schema, active Active, cfg *Config, prefix string, rs Rule
 		errs = append(errs, fmt.Errorf("%s: rate_limit must not be negative: %d", rulePath, rs.RateLimit))
 	}
 	for i, ref := range rs.Pipeline {
+		pipePath := AppendPointer(rulePath, "pipeline", strconv.Itoa(i))
 		if ref == "" {
-			errs = append(errs, fmt.Errorf("%s/pipeline/%d is empty; an empty pipeline is written as []", rulePath, i))
+			errs = append(errs, fmt.Errorf("%s is empty; an empty pipeline is written as []", pipePath))
 			continue
 		}
 		if _, declared := cfg.Processors[ref]; !declared {
-			errs = append(errs, fmt.Errorf("%s/pipeline/%d: unknown processor %q (declared: %v)", rulePath, i, ref, sortedKeys(cfg.Processors)))
+			errs = append(errs, fmt.Errorf("%s: unknown processor %q (declared: %v)", pipePath, ref, sortedKeys(cfg.Processors)))
 		}
 	}
 	return errs

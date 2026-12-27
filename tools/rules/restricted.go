@@ -63,16 +63,16 @@ func restrictedSelector(r *repo, p *pluginmeta.Package, f *pluginmeta.File, sele
 	switch f.Imports[alias.Name] {
 	case storagePath:
 		switch name {
-		case "Build", "Register", "AddFactory":
+		case "Build", "BuildActive", "Register", "AddFactory":
 			if !dirAllowed(p.Dir, storageOwnerDir) {
 				return restricted(r, f, selector, "storage."+name, storageOwnerDir+"/**")
 			}
 		}
 	case guardPath:
 		switch name {
-		case "Build":
+		case "Build", "BuildActive":
 			if !dirAllowed(p.Dir, assemblyDir, cliPluginDir) {
-				return restricted(r, f, selector, "guard.Build", assemblyDir+" and "+cliPluginDir)
+				return restricted(r, f, selector, "guard."+name, assemblyDir+" and "+cliPluginDir)
 			}
 		case "NewAuthority":
 			if !dirAllowed(p.Dir, protectionDir) {

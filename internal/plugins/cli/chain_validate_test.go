@@ -66,7 +66,7 @@ stage:
 	if code != exitFailure {
 		t.Fatalf("exit %d, want %d: a secret stage artifact without a sealing pipeline was accepted\nstderr: %s", code, exitFailure, stderr)
 	}
-	if !strings.Contains(stderr, "/stage.sources/control: a secret artifact's pipeline [squeeze] has no sealing processor") {
+	if !strings.Contains(stderr, "/stage/sources/control: a secret artifact's pipeline [squeeze] has no sealing processor") {
 		t.Fatalf("the refusal does not name the stage source and its pipeline:\n%s", stderr)
 	}
 }

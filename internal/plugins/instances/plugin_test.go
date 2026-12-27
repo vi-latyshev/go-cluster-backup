@@ -47,7 +47,14 @@ type sampleImpl string
 
 func (s sampleImpl) Sample() string { return string(s) }
 
-var sampleKind = instances.NewKind[sample]("sample")
+var (
+	sampleKind      = instances.NewKind[sample]("sample")
+	inputSampleKind = instances.NewInputKind[string, sample]("input_sample")
+)
+
+func newInputSample(_ context.Context, cfg treeConfig, _ instances.Deps, in string) (sample, error) {
+	return sampleImpl(cfg.Name + ":" + in), nil
+}
 
 func example() []byte {
 	return []byte(`{"name":"x","region":"r","token":{"file":"/f"},"nested":{"depth":1},"list":[{"key":"k"}],"values":{},"maybe":"m"}`)
@@ -530,5 +537,173 @@ func TestDurationDecode(t *testing.T) {
 	b, err := json.Marshal(cfg{Timeout: model.Duration(90 * time.Second)})
 	if err != nil || string(b) != `{"timeout":"1m30s"}` {
 		t.Fatalf("marshal: %s %v", b, err)
+	}
+}
+
+func TestInputKindRegisterAndBuildWith(t *testing.T) {
+	if got := sampleKind.Name(); got != "sample" {
+		t.Fatalf("Kind.Name = %q, want %q", got, "sample")
+	}
+	if got := inputSampleKind.Name(); got != "input_sample" {
+		t.Fatalf("InputKind.Name = %q, want %q", got, "input_sample")
+	}
+	if got := inputSampleKind.ID("in_tree"); got != "input_sample/in_tree" {
+		t.Fatalf("InputKind.ID = %q, want %q", got, "input_sample/in_tree")
+	}
+
+	r := instances.NewRegistry()
+	if err := instances.RegisterWith(r, inputSampleKind, instances.InputFactorySpec[treeConfig, string, sample]{
+		Type: "in_tree", Summary: "input sample", Stability: instances.Stable, Example: example(), New: newInputSample,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	deps := instances.Deps{Instance: "one", Log: slog.New(slog.DiscardHandler)}
+	v, err := instances.BuildWith(ctx, r, inputSampleKind, "in_tree", example(), "hello", deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := v.Sample(); got != "x:hello" {
+		t.Fatalf("Sample = %q, want %q", got, "x:hello")
+	}
+
+	// BuildAny refuses an InputKind factory.
+	if _, err := r.BuildAny(ctx, "input_sample", "in_tree", example(), deps); err == nil ||
+		!strings.Contains(err.Error(), "requires a construction input") {
+		t.Fatalf("BuildAny on InputKind = %v", err)
+	}
+
+	// BuildWith refuses a plain Kind factory.
+	if err := instances.Register(r, sampleKind, instances.FactorySpec[treeConfig, sample]{
+		Type: "plain", New: newSample,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	plainAsInput := instances.NewInputKind[string, sample]("sample")
+	if _, err := instances.BuildWith(ctx, r, plainAsInput, "plain", example(), "hello", deps); err == nil ||
+		!strings.Contains(err.Error(), "has no input factory") {
+		t.Fatalf("BuildWith on plain Kind = %v", err)
+	}
+
+	// BuildWith rejects an unknown type.
+	if _, err := instances.BuildWith(ctx, r, inputSampleKind, "missing", example(), "hello", deps); err == nil ||
+		!strings.Contains(err.Error(), `unknown input_sample type "missing"`) {
+		t.Fatalf("BuildWith unknown type = %v", err)
+	}
+
+	// BuildWith rejects a wrong In type inside the buildWith closure.
+	wrongInKind := instances.NewInputKind[int, sample]("input_sample")
+	if _, err := instances.BuildWith(ctx, r, wrongInKind, "in_tree", example(), 42, deps); err == nil ||
+		!strings.Contains(err.Error(), `input_sample "one": construction input int, want string`) {
+		t.Fatalf("BuildWith wrong In type = %v", err)
+	}
+
+	// BuildWith rejects a wrong return type T.
+	type other interface{ Other() string }
+	wrongRetKind := instances.NewInputKind[string, other]("input_sample")
+	if _, err := instances.BuildWith(ctx, r, wrongRetKind, "in_tree", example(), "hello", deps); err == nil ||
+		!strings.Contains(err.Error(), "constructed") {
+		t.Fatalf("BuildWith wrong return type = %v", err)
+	}
+
+	// BuildWith wraps decode errors with "<kind> <instance>: <err>".
+	if _, err := instances.BuildWith(ctx, r, inputSampleKind, "in_tree", jsontext.Value(`{}`), "hello", deps); err == nil ||
+		!strings.Contains(err.Error(), `input_sample "one":`) {
+		t.Fatalf("BuildWith decode error = %v", err)
+	}
+
+	// BuildWith wraps constructor errors with "<kind> <instance>: <err>".
+	boom := errors.New("boom")
+	if err := instances.RegisterWith(r, inputSampleKind, instances.InputFactorySpec[treeConfig, string, sample]{
+		Type: "failing",
+		New: func(context.Context, treeConfig, instances.Deps, string) (sample, error) {
+			return nil, boom
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = instances.BuildWith(ctx, r, inputSampleKind, "failing", example(), "hello", deps)
+	if !errors.Is(err, boom) || !strings.Contains(err.Error(), `input_sample "one":`) {
+		t.Fatalf("BuildWith constructor error = %v", err)
+	}
+}
+
+func TestRegisterWithRejectsBadSpecs(t *testing.T) {
+	cases := []struct {
+		name string
+		kind instances.InputKind[string, sample]
+		spec instances.InputFactorySpec[treeConfig, string, sample]
+		want string
+	}{
+		{"empty kind", instances.NewInputKind[string, sample](""), instances.InputFactorySpec[treeConfig, string, sample]{Type: "a", New: newInputSample}, "kind name is empty"},
+		{"bad name", inputSampleKind, instances.InputFactorySpec[treeConfig, string, sample]{Type: "Bad", New: newInputSample}, "must match"},
+		{"empty name", inputSampleKind, instances.InputFactorySpec[treeConfig, string, sample]{Type: "", New: newInputSample}, "must match"},
+		{"nil constructor", inputSampleKind, instances.InputFactorySpec[treeConfig, string, sample]{Type: "a"}, "New is nil"},
+		{"bad example", inputSampleKind, instances.InputFactorySpec[treeConfig, string, sample]{Type: "a", New: newInputSample, Example: []byte(`{"name":42}`)}, "Example does not decode"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := instances.NewRegistry()
+			err := instances.RegisterWith(r, tc.kind, tc.spec)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("RegisterWith(%s) = %v, want substring %q", tc.name, err, tc.want)
+			}
+		})
+	}
+	r := instances.NewRegistry()
+	if err := instances.RegisterWith(r, inputSampleKind, instances.InputFactorySpec[treeConfig, string, sample]{Type: "dup", New: newInputSample}); err != nil {
+		t.Fatal(err)
+	}
+	if err := instances.RegisterWith(r, inputSampleKind, instances.InputFactorySpec[treeConfig, string, sample]{Type: "dup", New: newInputSample}); err == nil ||
+		!strings.Contains(err.Error(), "registered twice") {
+		t.Fatalf("duplicate RegisterWith = %v", err)
+	}
+}
+
+func TestProviderIDsSortedAndEmpty(t *testing.T) {
+	r := instances.NewRegistry()
+	if got := r.ProviderIDs(); len(got) != 0 {
+		t.Fatalf("empty ProviderIDs = %v, want empty", got)
+	}
+	for _, id := range []string{"zeta", "alpha", "middle"} {
+		if err := instances.RegisterProvider[providerConfig](r, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := r.ProviderIDs()
+	want := []string{"alpha", "middle", "zeta"}
+	if len(got) != len(want) {
+		t.Fatalf("ProviderIDs = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ProviderIDs[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestFieldsRecursesIntoMapOfStruct(t *testing.T) {
+	type mapEntry struct {
+		Endpoint string `json:"endpoint" doc:"entry endpoint"`
+		Ignored  string `json:"-"`
+	}
+	type mapConfig struct {
+		Targets map[string]mapEntry `json:"targets" doc:"named targets"`
+	}
+	r := instances.NewRegistry()
+	if err := instances.Register(r, sampleKind, instances.FactorySpec[mapConfig, sample]{
+		Type: "mapped",
+		New:  func(context.Context, mapConfig, instances.Deps) (sample, error) { return sampleImpl("m"), nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	descs := r.Descriptors()
+	if len(descs) != 1 || len(descs[0].Fields) != 1 {
+		t.Fatalf("Descriptors = %+v", descs)
+	}
+	tf := descs[0].Fields[0]
+	if tf.Name != "targets" || len(tf.Fields) != 1 || tf.Fields[0].Name != "endpoint" || tf.Fields[0].Type != "string" {
+		t.Fatalf("targets field = %+v, want recursed endpoint field", tf)
 	}
 }

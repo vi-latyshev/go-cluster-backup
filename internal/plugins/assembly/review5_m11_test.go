@@ -138,7 +138,7 @@ func TestR5_M11_MalformedEntriesInEveryCollection(t *testing.T) {
 					},
 				}
 			},
-			want: `/stage.sources/zzz/pipeline/0: unknown processor instance "ghost_processor"`,
+			want: `/stage/sources/zzz/pipeline/0: unknown processor instance "ghost_processor"`,
 		},
 	}
 	for _, tc := range cases {

@@ -76,7 +76,8 @@ func TestHandlerRendersAnEvent(t *testing.T) {
 
 // TestHandlerRendersAPlainRecord: a plugin's or the command layer's own
 // diagnostic carries no event; it is rendered as it stands, under its instance's
-// prefix, and its extra attributes appear only at debug.
+// prefix. Plain Info omits attributes until debug, while Warn and Error keep
+// their attributes at the default Info level.
 func TestHandlerRendersAPlainRecord(t *testing.T) {
 	var buf bytes.Buffer
 	base := NewHandler(&buf, slog.LevelInfo)
@@ -91,17 +92,29 @@ func TestHandlerRendersAPlainRecord(t *testing.T) {
 		t.Errorf("info record = %q, want %q", got, want)
 	}
 
+	for _, lvl := range []slog.Level{slog.LevelWarn, slog.LevelError} {
+		buf.Reset()
+		r = slog.NewRecord(at, lvl, "failed", 0)
+		r.AddAttrs(slog.String("err", "boom"))
+		if err := h.Handle(context.Background(), r); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := buf.String(), "[04:13:51] source postgres/main: failed  {err=boom}\n"; got != want {
+			t.Errorf("%v record = %q, want %q", lvl, got, want)
+		}
+	}
+
 	buf.Reset()
 	debug := NewHandler(&buf, slog.LevelDebug).WithAttrs([]slog.Attr{
 		slog.String("kind", "source"), slog.String("type", "postgres"), slog.String("instance", "main"),
 		slog.String("extra", "v"),
 	})
-	r = slog.NewRecord(at, slog.LevelInfo, "connected", 0)
-	r.AddAttrs(slog.String("address", "host:5432"), slog.Any(EventAttrKey, "not-an-event"))
+	r = slog.NewRecord(at, slog.LevelDebug, "connected", 0)
+	r.AddAttrs(slog.String("address", "host:5432"), slog.String(EventAttrKey, "not-an-event"), slog.String("instance", "replica"))
 	if err := debug.Handle(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
-	want := "[04:13:51] source postgres/main: connected  {address=host:5432, extra=v}\n"
+	want := "[04:13:51] source postgres/main: connected  {address=host:5432, event=not-an-event, instance=replica, extra=v}\n"
 	if got := buf.String(); got != want {
 		t.Errorf("debug record = %q, want %q", got, want)
 	}
@@ -190,15 +203,28 @@ func TestPrefixOf(t *testing.T) {
 	}
 }
 
-// TestDebugAttrs: the machine detail of a plain record is its own attributes,
-// with the instance's own and the event's kept out.
+// TestDebugAttrs: the machine detail of a plain record includes its own
+// attributes (even "event" strings and "instance"), skips only structured Event
+// values, and keeps handler-level prefix keys out.
 func TestDebugAttrs(t *testing.T) {
-	attrs := []slog.Attr{slog.String("kind", "source"), slog.String("type", "postgres"), slog.String("extra", "v")}
+	attrs := []slog.Attr{
+		slog.String("kind", "source"),
+		slog.String("type", "postgres"),
+		slog.String("instance", "main"),
+		slog.String("group", "g"),
+		slog.String("extra", "v"),
+	}
 	at := time.Date(2026, 10, 18, 4, 13, 51, 0, time.UTC)
 	r := slog.NewRecord(at, slog.LevelInfo, "m", 0)
-	r.AddAttrs(slog.String("address", "host:5432"), slog.String("extra", "record"), slog.String("group", "g"))
+	r.AddAttrs(
+		slog.String("address", "host:5432"),
+		slog.String("extra", "record"),
+		slog.Any(EventAttrKey, New("ignored")),
+		slog.String(EventAttrKey, "finished"),
+		slog.String("instance", "replica"),
+	)
 	got := debugAttrs(r, attrs)
-	want := "address=host:5432, extra=record"
+	want := "address=host:5432, extra=record, event=finished, instance=replica"
 	if got != want {
 		t.Errorf("debugAttrs = %q, want %q", got, want)
 	}

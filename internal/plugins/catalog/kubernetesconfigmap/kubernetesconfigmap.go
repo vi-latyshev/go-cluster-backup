@@ -47,7 +47,16 @@ func New(ctx context.Context, cfg Config, _ instances.Deps) (catalog.Catalog, er
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &Catalog{cfg: cfg}, nil
+	return &Catalog{
+		cfg: cfg,
+		lazy: kubeapi.NewLazy(kubeapi.Options{
+			HostEnv:   cfg.APIHostEnv,
+			PortEnv:   cfg.APIPortEnv,
+			TokenFile: cfg.TokenFile,
+			CAFile:    cfg.CAFile,
+			Timeout:   cfg.RequestTimeout.Std(),
+		}),
+	}, nil
 }
 
 func (c *Config) Validate() error {
@@ -76,9 +85,12 @@ func (c *Config) Validate() error {
 }
 
 type Catalog struct {
-	cfg    Config
-	client *kubeapi.Client
+	cfg  Config
+	lazy *kubeapi.Lazy
 }
+
+// Close releases idle connections held by the cached API client.
+func (c *Catalog) Close() error { return c.lazy.Close() }
 
 // WriteTimeout is the upper bound of one record write: a read and a patch, so
 // twice request_timeout.
@@ -90,7 +102,7 @@ var _ catalog.WriteBounded = (*Catalog)(nil)
 // usable and that the ConfigMap is readable. An absent ConfigMap passes: the
 // deployment manifest creates it before the first run.
 func (c *Catalog) Check(ctx context.Context) error {
-	_, err := c.read(ctx)
+	_, _, err := c.read(ctx)
 	if err == nil {
 		return nil
 	}
@@ -109,7 +121,7 @@ func (c *Catalog) Acquire(ctx context.Context, req catalog.LeaseRequest) (catalo
 	if err := ctx.Err(); err != nil {
 		return catalog.Lease{}, err
 	}
-	cm, err := c.read(ctx)
+	cm, client, err := c.read(ctx)
 	if err != nil {
 		return catalog.Lease{}, err
 	}
@@ -140,7 +152,7 @@ func (c *Catalog) Acquire(ctx context.Context, req catalog.LeaseRequest) (catalo
 	// The patch is conditional on the version just read: two runs racing here
 	// both see the same claim, one patch wins, and the loser gets a conflict the
 	// execution retries — its next read sees the winner's claim.
-	if err := c.patch(ctx, cm.Metadata.ResourceVersion, body); err != nil {
+	if err := c.patch(ctx, client, cm.Metadata.ResourceVersion, body); err != nil {
 		return catalog.Lease{}, err
 	}
 	return lease, nil
@@ -156,7 +168,7 @@ func (c *Catalog) MarkUncertainty(ctx context.Context, lease catalog.Lease) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cm, err := c.read(ctx)
+	cm, client, err := c.read(ctx)
 	if err != nil {
 		return err
 	}
@@ -174,7 +186,7 @@ func (c *Catalog) MarkUncertainty(ctx context.Context, lease catalog.Lease) erro
 		// be recorded and must not be reported as marked.
 		return pluginerrors.Permanent(fmt.Errorf("encode lease: %w", err))
 	}
-	return c.patch(ctx, cm.Metadata.ResourceVersion, body)
+	return c.patch(ctx, client, cm.Metadata.ResourceVersion, body)
 }
 
 // ClearUncertainty removes the record's uncertainty while the claim is still
@@ -184,7 +196,7 @@ func (c *Catalog) ClearUncertainty(ctx context.Context, lease catalog.Lease) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cm, err := c.read(ctx)
+	cm, client, err := c.read(ctx)
 	if err != nil {
 		return err
 	}
@@ -199,7 +211,7 @@ func (c *Catalog) ClearUncertainty(ctx context.Context, lease catalog.Lease) err
 		return nil // already known
 	}
 	held.Uncertainty = nil
-	return c.patch(ctx, cm.Metadata.ResourceVersion, must.Do(json.Marshal(held)))
+	return c.patch(ctx, client, cm.Metadata.ResourceVersion, must.Do(json.Marshal(held)))
 }
 
 // ObserveUncertainty records a full survey's inventory digest in the record's
@@ -210,7 +222,7 @@ func (c *Catalog) ObserveUncertainty(ctx context.Context, lease catalog.Lease, d
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cm, err := c.read(ctx)
+	cm, client, err := c.read(ctx)
 	if err != nil {
 		return err
 	}
@@ -228,7 +240,7 @@ func (c *Catalog) ObserveUncertainty(ctx context.Context, lease catalog.Lease, d
 		// be recorded and must not be reported as observed.
 		return pluginerrors.Permanent(fmt.Errorf("encode lease: %w", err))
 	}
-	return c.patch(ctx, cm.Metadata.ResourceVersion, body)
+	return c.patch(ctx, client, cm.Metadata.ResourceVersion, body)
 }
 
 // Release drops the claim if its token is still the holder's; a claim already
@@ -239,7 +251,7 @@ func (c *Catalog) Release(ctx context.Context, lease catalog.Lease) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cm, err := c.read(ctx)
+	cm, client, err := c.read(ctx)
 	if err != nil {
 		if class, _ := pluginerrors.ClassOf(err); class == pluginerrors.ClassNotFound {
 			return nil // no object, no claim to drop
@@ -257,7 +269,7 @@ func (c *Catalog) Release(ctx context.Context, lease catalog.Lease) error {
 	// not to the holder that is leaving. Only the record's own uncertainty is
 	// carried over — a value that decoded always encodes again.
 	cleared := catalog.Lease{Uncertainty: held.Uncertainty}
-	return c.patch(ctx, cm.Metadata.ResourceVersion, must.Do(json.Marshal(cleared)))
+	return c.patch(ctx, client, cm.Metadata.ResourceVersion, must.Do(json.Marshal(cleared)))
 }
 
 // HolderState reports whether the holder pod terminated, and whether the proof
@@ -295,29 +307,29 @@ func (c *Catalog) HolderState(ctx context.Context, lease catalog.Lease) (termina
 // read loads the ConfigMap carrying the lease record. An absent object, or one
 // the API server answered without a version, is reported as not_found: nothing
 // here creates it, and an unconditional patch is not a compare-and-swap.
-func (c *Catalog) read(ctx context.Context) (kubeapi.ConfigMap, error) {
+func (c *Catalog) read(ctx context.Context) (kubeapi.ConfigMap, *kubeapi.Client, error) {
 	client, err := c.clientFor()
 	if err != nil {
-		return kubeapi.ConfigMap{}, err
+		return kubeapi.ConfigMap{}, nil, err
 	}
 	cm, err := client.GetConfigMap(ctx, c.cfg.Namespace, c.cfg.Name)
 	if err != nil {
 		if class, _ := pluginerrors.ClassOf(err); class == pluginerrors.ClassNotFound {
-			return kubeapi.ConfigMap{}, pluginerrors.NotFound(fmt.Errorf("configmap %s/%s does not exist; the deployment manifest creates it", c.cfg.Namespace, c.cfg.Name))
+			return kubeapi.ConfigMap{}, nil, pluginerrors.NotFound(fmt.Errorf("configmap %s/%s does not exist; the deployment manifest creates it", c.cfg.Namespace, c.cfg.Name))
 		}
-		return kubeapi.ConfigMap{}, err
+		return kubeapi.ConfigMap{}, nil, err
 	}
 	if cm.Metadata.ResourceVersion == "" {
-		return kubeapi.ConfigMap{}, pluginerrors.NotFound(fmt.Errorf("configmap %s/%s answered without a resourceVersion; it is not a claim to write to", c.cfg.Namespace, c.cfg.Name))
+		return kubeapi.ConfigMap{}, nil, pluginerrors.NotFound(fmt.Errorf("configmap %s/%s answered without a resourceVersion; it is not a claim to write to", c.cfg.Namespace, c.cfg.Name))
 	}
-	return cm, nil
+	return cm, client, nil
 }
 
 // patch writes the lease record under the configured key, conditional on the
-// version just read. It is called only after read succeeded, so the client is
-// built.
-func (c *Catalog) patch(ctx context.Context, version string, body []byte) error {
-	_, err := c.client.PatchConfigMapData(ctx, c.cfg.Namespace, c.cfg.Name, map[string]string{c.cfg.LeaseKey: string(body)}, version)
+// version just read. It is called only after read succeeded, using the client
+// it returned.
+func (c *Catalog) patch(ctx context.Context, client *kubeapi.Client, version string, body []byte) error {
+	_, err := client.PatchConfigMapData(ctx, c.cfg.Namespace, c.cfg.Name, map[string]string{c.cfg.LeaseKey: string(body)}, version)
 	return err
 }
 
@@ -347,22 +359,12 @@ func parseLease(raw string) (*catalog.Lease, error) {
 }
 
 func (c *Catalog) clientFor() (*kubeapi.Client, error) {
-	if c.client != nil {
-		return c.client, nil
-	}
-	client, err := kubeapi.New(kubeapi.Options{
-		HostEnv:   c.cfg.APIHostEnv,
-		PortEnv:   c.cfg.APIPortEnv,
-		TokenFile: c.cfg.TokenFile,
-		CAFile:    c.cfg.CAFile,
-		Timeout:   c.cfg.RequestTimeout.Std(),
-	})
+	client, err := c.lazy.Client()
 	if err != nil {
 		// Missing environment, an unreadable CA: config, not a transient fault.
 		return nil, pluginerrors.Permanent(err)
 	}
-	c.client = client
-	return c.client, nil
+	return client, nil
 }
 
 const example = `{

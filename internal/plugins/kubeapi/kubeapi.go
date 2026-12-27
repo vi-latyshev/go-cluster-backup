@@ -7,15 +7,14 @@
 //
 // Every method makes one attempt, like every plugin, and classifies its error
 // with the framework's markers: 404 is not_found, 401/403 and other 4xx are
-// permanent, 5xx, timeouts and transport failures are transient, and a
-// cancelled context is returned as itself.
+// permanent, 409/410/429, 5xx, timeouts and transport failures are transient
+// (honouring Retry-After on 429 and 5xx), and a cancelled context is returned
+// as itself.
 package kubeapi
 
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -77,23 +76,16 @@ func New(opts Options) (*Client, error) {
 	if port == "" {
 		return nil, fmt.Errorf("environment variable %s is empty or unset", opts.PortEnv)
 	}
-	caPEM, err := os.ReadFile(opts.CAFile)
+	tr, err := newCATransport(opts.CAFile)
 	if err != nil {
-		return nil, fmt.Errorf("read CA file: %w", err)
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
-		return nil, fmt.Errorf("CA file %s holds no certificate", opts.CAFile)
+		return nil, err
 	}
 	return &Client{
 		base:      "https://" + net.JoinHostPort(host, port),
 		tokenFile: opts.TokenFile,
 		http: &http.Client{
-			Transport: &http.Transport{TLSClientConfig: &tls.Config{
-				RootCAs:    pool,
-				MinVersion: tls.VersionTLS12,
-			}},
-			Timeout: opts.Timeout,
+			Transport: tr,
+			Timeout:   opts.Timeout,
 		},
 	}, nil
 }
@@ -408,39 +400,38 @@ func (c *Client) ListPods(ctx context.Context, req ListRequest) ([]Pod, error) {
 }
 
 // ListPVCs lists persistent volume claims across all namespaces with the label
-// selector, following the continue token to the end. Every phase comes back:
-// the API server registers status.phase as a field selector for pods, not for
-// claims, and answers HTTP 400 for it on this resource ("status.phase" is not a
-// known field selector; only "metadata.name", "metadata.namespace" — confirmed
-// against the live server), so no field selector is ever sent and no phase is
-// dropped here: a claim in Pending has no volume yet, one in Lost has lost its
-// binding, and the caller decides what each of them means.
+// selector and any caller-supplied field selector, following the continue token
+// to the end. Every phase comes back: the API server registers status.phase as
+// a field selector for pods, not for claims, and answers HTTP 400 for it on
+// this resource ("status.phase" is not a known field selector; only
+// "metadata.name", "metadata.namespace" — confirmed against the live server),
+// so a request that asks for a phase is refused here.
 func (c *Client) ListPVCs(ctx context.Context, req ListRequest) ([]PVC, error) {
 	if err := phaseRefused("/api/v1/persistentvolumeclaims", req.Phase); err != nil {
 		return nil, err
 	}
-	return listAll[PVC](ctx, c, "/api/v1/persistentvolumeclaims", req, "")
+	return listAll[PVC](ctx, c, "/api/v1/persistentvolumeclaims", req, req.FieldSelector)
 }
 
 // ListPVs lists persistent volumes — a cluster-scoped resource, so no namespace
-// is involved — with the label selector, following the continue token to the
-// end. No field selector is sent.
+// is involved — with the label selector and any caller-supplied field selector,
+// following the continue token to the end.
 func (c *Client) ListPVs(ctx context.Context, req ListRequest) ([]PV, error) {
 	if err := phaseRefused("/api/v1/persistentvolumes", req.Phase); err != nil {
 		return nil, err
 	}
-	return listAll[PV](ctx, c, "/api/v1/persistentvolumes", req, "")
+	return listAll[PV](ctx, c, "/api/v1/persistentvolumes", req, req.FieldSelector)
 }
 
-// ListJobs lists the batch/v1 Jobs of one namespace, with the label selector,
-// following the continue token to the end. No field selector is sent: the caller
-// orders and filters by owner and creation time.
+// ListJobs lists the batch/v1 Jobs of one namespace, with the label selector
+// and any caller-supplied field selector, following the continue token to the
+// end.
 func (c *Client) ListJobs(ctx context.Context, namespace string, req ListRequest) ([]Job, error) {
 	path := "/apis/batch/v1/namespaces/" + url.PathEscape(namespace) + "/jobs"
 	if err := phaseRefused(path, req.Phase); err != nil {
 		return nil, err
 	}
-	return listAll[Job](ctx, c, path, req, "")
+	return listAll[Job](ctx, c, path, req, req.FieldSelector)
 }
 
 // ListPodsIn lists the pods of one namespace, with the label selector and a
@@ -666,14 +657,14 @@ func (c *Client) doWith(ctx context.Context, method, path, contentType string, q
 		return statusError(method, path, resp)
 	}
 	if out == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBytes))
 		return nil
 	}
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return pluginerrors.Transient(fmt.Errorf("%s %s: read response: %w", method, path, err))
-	}
-	if err := json.Unmarshal(raw, out); err != nil {
+	br := &boundedReader{r: io.LimitReader(resp.Body, maxResponseBytes+1), limit: maxResponseBytes}
+	if err := json.UnmarshalRead(br, out); err != nil {
+		if br.readErr != nil {
+			return pluginerrors.Transient(fmt.Errorf("%s %s: read response: %w", method, path, br.readErr))
+		}
 		return pluginerrors.Transient(fmt.Errorf("%s %s: decode response: %w", method, path, err))
 	}
 	return nil
@@ -713,9 +704,12 @@ func statusError(method, path string, resp *http.Response) error {
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
 		return pluginerrors.NotFound(err)
-	case resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusTooManyRequests:
+	case resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusGone:
 		return pluginerrors.Transient(err)
-	case resp.StatusCode >= 500:
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		if d := pluginerrors.ParseRetryAfter(resp.Header.Get("Retry-After")); d > 0 {
+			return pluginerrors.RetryAfter(err, d)
+		}
 		return pluginerrors.Transient(err)
 	default:
 		// 401, 403 (RBAC), 422 and every other client error: retrying an

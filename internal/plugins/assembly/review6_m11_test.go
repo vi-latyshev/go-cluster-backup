@@ -21,10 +21,11 @@ func TestR6_M11_ReadableMembers(t *testing.T) {
 				si["artifact"] = 7
 				if collection == "sources" {
 					cfg["sources"] = map[string]any{"alpha": si}
+					want = `/sources/alpha/pipeline/0: unknown processor instance "ghost_processor"`
 				} else {
 					cfg["stage"] = map[string]any{"dir": t.TempDir(), "degraded_exit_code": 3, "failed_exit_code": 7, "sources": map[string]any{"alpha": si}}
+					want = `/stage/sources/alpha/pipeline/0: unknown processor instance "ghost_processor"`
 				}
-				want = "/" + collection + `/alpha/pipeline/0: unknown processor instance "ghost_processor"`
 			}
 			_, err := w.newAssemblyErr(t, cfg)
 			if err == nil {

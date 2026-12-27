@@ -52,7 +52,7 @@ func TestR8_M11_SentinelIsAReadableReference(t *testing.T) {
 			if err == nil {
 				t.Fatal("invalid selection accepted")
 			}
-			want := fmt.Sprintf("/%s/alpha/pipeline/0: unknown processor instance %q", section, ref)
+			want := fmt.Sprintf("/%s/alpha/pipeline/0: unknown processor instance %q", strings.ReplaceAll(section, ".", "/"), ref)
 			if !strings.Contains(err.Error(), want) {
 				t.Fatalf("readable string reference hidden: %v", err)
 			}

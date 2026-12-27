@@ -198,6 +198,166 @@ func TestInspectCatchesBrokenPlugins(t *testing.T) {
 	}
 }
 
+func TestInspectSecretNamePatterns(t *testing.T) {
+	cases := []struct {
+		name   string
+		reject bool
+		reg    func(*instances.Registry) error
+	}{
+		{
+			name:   "api_key",
+			reject: true,
+			reg: func(r *instances.Registry) error {
+				type cfg struct {
+					APIKey string `json:"api_key" doc:"an api key"`
+				}
+				return instances.Register(r, widgetKind, instances.FactorySpec[cfg, widget]{
+					Type: "s_api_key", Example: []byte(`{"api_key":"v"}`),
+					New: func(context.Context, cfg, instances.Deps) (widget, error) { return &widgetImpl{}, nil },
+				})
+			},
+		},
+		{
+			name:   "private_key",
+			reject: true,
+			reg: func(r *instances.Registry) error {
+				type cfg struct {
+					PrivateKey string `json:"private_key" doc:"a private key"`
+				}
+				return instances.Register(r, widgetKind, instances.FactorySpec[cfg, widget]{
+					Type: "s_private_key", Example: []byte(`{"private_key":"v"}`),
+					New: func(context.Context, cfg, instances.Deps) (widget, error) { return &widgetImpl{}, nil },
+				})
+			},
+		},
+		{
+			name:   "signing_key",
+			reject: true,
+			reg: func(r *instances.Registry) error {
+				type cfg struct {
+					SigningKey string `json:"signing_key" doc:"a signing key"`
+				}
+				return instances.Register(r, widgetKind, instances.FactorySpec[cfg, widget]{
+					Type: "s_signing_key", Example: []byte(`{"signing_key":"v"}`),
+					New: func(context.Context, cfg, instances.Deps) (widget, error) { return &widgetImpl{}, nil },
+				})
+			},
+		},
+		{
+			name:   "access_key",
+			reject: true,
+			reg: func(r *instances.Registry) error {
+				type cfg struct {
+					AccessKey string `json:"access_key" doc:"an access key"`
+				}
+				return instances.Register(r, widgetKind, instances.FactorySpec[cfg, widget]{
+					Type: "s_access_key", Example: []byte(`{"access_key":"v"}`),
+					New: func(context.Context, cfg, instances.Deps) (widget, error) { return &widgetImpl{}, nil },
+				})
+			},
+		},
+		{
+			name:   "passphrase",
+			reject: true,
+			reg: func(r *instances.Registry) error {
+				type cfg struct {
+					Passphrase string `json:"passphrase" doc:"a passphrase"`
+				}
+				return instances.Register(r, widgetKind, instances.FactorySpec[cfg, widget]{
+					Type: "s_passphrase", Example: []byte(`{"passphrase":"v"}`),
+					New: func(context.Context, cfg, instances.Deps) (widget, error) { return &widgetImpl{}, nil },
+				})
+			},
+		},
+		{
+			name:   "bearer",
+			reject: true,
+			reg: func(r *instances.Registry) error {
+				type cfg struct {
+					Bearer string `json:"bearer" doc:"a bearer value"`
+				}
+				return instances.Register(r, widgetKind, instances.FactorySpec[cfg, widget]{
+					Type: "s_bearer", Example: []byte(`{"bearer":"v"}`),
+					New: func(context.Context, cfg, instances.Deps) (widget, error) { return &widgetImpl{}, nil },
+				})
+			},
+		},
+		{
+			name:   "dsn",
+			reject: true,
+			reg: func(r *instances.Registry) error {
+				type cfg struct {
+					DSN string `json:"dsn" doc:"a dsn"`
+				}
+				return instances.Register(r, widgetKind, instances.FactorySpec[cfg, widget]{
+					Type: "s_dsn", Example: []byte(`{"dsn":"v"}`),
+					New: func(context.Context, cfg, instances.Deps) (widget, error) { return &widgetImpl{}, nil },
+				})
+			},
+		},
+		{
+			name:   "lease_key",
+			reject: false,
+			reg: func(r *instances.Registry) error {
+				type cfg struct {
+					LeaseKey string `json:"lease_key" doc:"a lease key"`
+				}
+				return instances.Register(r, widgetKind, instances.FactorySpec[cfg, widget]{
+					Type: "ok_lease_key", Example: []byte(`{"lease_key":"v"}`),
+					New: func(context.Context, cfg, instances.Deps) (widget, error) { return &widgetImpl{}, nil },
+				})
+			},
+		},
+		{
+			name:   "auth_mode",
+			reject: false,
+			reg: func(r *instances.Registry) error {
+				type cfg struct {
+					AuthMode string `json:"auth_mode" doc:"an auth mode"`
+				}
+				return instances.Register(r, widgetKind, instances.FactorySpec[cfg, widget]{
+					Type: "ok_auth_mode", Example: []byte(`{"auth_mode":"v"}`),
+					New: func(context.Context, cfg, instances.Deps) (widget, error) { return &widgetImpl{}, nil },
+				})
+			},
+		},
+		{
+			name:   "api_key_file",
+			reject: false,
+			reg: func(r *instances.Registry) error {
+				type cfg struct {
+					APIKeyFile string `json:"api_key_file" doc:"a path"`
+				}
+				return instances.Register(r, widgetKind, instances.FactorySpec[cfg, widget]{
+					Type: "ok_api_key_file", Example: []byte(`{"api_key_file":"/var/run/key"}`),
+					New: func(context.Context, cfg, instances.Deps) (widget, error) { return &widgetImpl{}, nil },
+				})
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := instances.NewRegistry()
+			if err := tc.reg(r); err != nil {
+				t.Fatal(err)
+			}
+			issues := plugintest.Inspect(r)
+			if !tc.reject {
+				if len(issues) != 0 {
+					t.Fatalf("false positive: %+v", issues)
+				}
+				return
+			}
+			for _, iss := range issues {
+				if iss.Check == "secrets typed" {
+					return
+				}
+			}
+			t.Fatalf("issue %q not found among %+v", "secrets typed", issues)
+		})
+	}
+}
+
 type plainWidget struct{}
 
 func (plainWidget) Widget() string { return "p" }

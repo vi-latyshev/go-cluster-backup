@@ -128,21 +128,7 @@ func (r *Reporter) identity() (namespace, pod string) {
 
 // clientFor builds the API client on first use.
 func (r *Reporter) clientFor() (*kubeapi.Client, error) {
-	if r.client != nil {
-		return r.client, nil
-	}
-	client, err := kubeapi.New(kubeapi.Options{
-		HostEnv:   r.cfg.APIHostEnv,
-		PortEnv:   r.cfg.APIPortEnv,
-		TokenFile: r.cfg.TokenFile,
-		CAFile:    r.cfg.CAFile,
-		Timeout:   r.cfg.RequestTimeout.Std(),
-	})
-	if err != nil {
-		return nil, err
-	}
-	r.client = client
-	return client, nil
+	return r.lazy.Client()
 }
 
 // previousJobPageSize bounds one listing page of the Job/pod walk. It is a fixed

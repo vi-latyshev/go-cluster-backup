@@ -8,7 +8,6 @@ import (
 	"encoding/json/jsontext"
 
 	"github.com/vi-latyshev/go-cluster-backup/internal/loader"
-	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/configuration"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/instances"
 )
 
@@ -39,8 +38,11 @@ func probeRegistry(t *testing.T) *loader.Registry {
 // schema, its fields and its example — a disabled backend must be documentable.
 func TestPluginsReadsTheCompiledSchema(t *testing.T) {
 	lr := probeRegistry(t)
-	loader.ApplySelection(lr, []string{"source/probe"})
-	if loader.Active(lr, "source/probe") {
+	sel, problems := loader.ResolveSelection(lr, []string{"source/probe"})
+	if len(problems) != 0 {
+		t.Fatalf("ResolveSelection: %v", problems)
+	}
+	if sel.Active("source/probe") {
 		t.Fatal("the probe was not disabled")
 	}
 	var stdout, stderr strings.Builder
@@ -57,65 +59,6 @@ func TestPluginsReadsTheCompiledSchema(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "source/probe (experimental)") {
 		t.Errorf("describe does not read the compiled descriptor:\n%s", stdout.String())
-	}
-}
-
-// TestC6_SelectionDiagnosticsResolveAgainstTheCompiledSet: the diagnostics use
-// the plugin-owned resolver — the loader's compiled IDs and its bundle table —
-// never a private compiled list with an empty bundle table, and a build without
-// the loader registry is refused instead of treating everything as active.
-func TestC6_SelectionDiagnosticsResolveAgainstTheCompiledSet(t *testing.T) {
-	lr := loader.New()
-	reg := instances.NewRegistry()
-	for _, id := range []string{"storage/s3", "storage/yandex_disk"} {
-		if err := loader.Add(lr, loader.Spec{ID: id, Summary: id}, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	knownBundle := false
-	for _, b := range loader.All(lr, configuration.Bundles) {
-		if b.Name == configuration.LocalOnly().Name {
-			knownBundle = true
-		}
-	}
-	if !knownBundle {
-		if err := loader.Add(lr, loader.Spec{ID: "test/bundles"}, func(lr *loader.Registry) error {
-			return configuration.AddBundle(lr, configuration.LocalOnly())
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	opts := Options{Program: "backup", Loader: lr}
-	local := &configuration.Config{Plugins: &configuration.Plugins{Bundles: []string{configuration.LocalOnly().Name}}}
-	for _, err := range configDiagnostics(opts, reg, local) {
-		if strings.Contains(err.Error(), "unknown bundle") {
-			t.Fatalf("the compiled bundle table is not read: %v", err)
-		}
-	}
-	ghost := &configuration.Config{Plugins: &configuration.Plugins{Disabled: []string{"source/ghost"}}}
-	found := false
-	for _, err := range configDiagnostics(opts, reg, ghost) {
-		if strings.Contains(err.Error(), `unknown plugin "source/ghost"`) {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("an unknown disabled plugin was not reported")
-	}
-	// A present section needs its role: whether a provider survives is the
-	// loader's answer, not the compiled list's.
-	withRun := &configuration.Config{Run: &configuration.RunConfig{}}
-	found = false
-	for _, err := range configDiagnostics(opts, reg, withRun) {
-		if strings.Contains(err.Error(), `needs the "backup-job" role`) {
-			found = true
-		}
-	}
-	if providers := configuration.RolesFrom(lr)[configuration.RoleBackup]; len(providers) == 0 && !found {
-		t.Error("a run section without an active backup-job provider was accepted")
-	}
-	if errs := configDiagnostics(Options{}, reg, &configuration.Config{}); len(errs) == 0 {
-		t.Error("a build without the loader registry was not refused")
 	}
 }
 

@@ -140,7 +140,7 @@ func wiringConfig(t *testing.T, opts kubeapi.Options, secretsPath, spoolDir, sto
 			"holder_pod_env":            "",
 			"holder_uid_env":            "",
 			"writer_identity":           "",
-			"retry":                     map[string]any{"attempts": attempts, "initial_delay": retryDelay, "max_delay": retryDelay, "jitter": 0},
+			"retry":                     map[string]any{"attempts": attempts, "initial_delay": retryDelay, "max_delay": retryDelay, "jitter": 0, "max_retry_after": "2m"},
 		},
 		"layout": map[string]any{
 			"run_prefix":       "runs/{{ .Run.ID }}",
@@ -155,7 +155,7 @@ func wiringConfig(t *testing.T, opts kubeapi.Options, secretsPath, spoolDir, sto
 			"spool_reserve_bytes": 1 << 20,
 			"storage_order":       []any{"local"},
 			"unclassified_error":  "transient",
-			"retry":               map[string]any{"attempts": attempts, "initial_delay": retryDelay, "max_delay": retryDelay, "jitter": 0},
+			"retry":               map[string]any{"attempts": attempts, "initial_delay": retryDelay, "max_delay": retryDelay, "jitter": 0, "max_retry_after": "2m"},
 			"apply": map[string]any{"files": map[string]any{
 				"preserve_owner": true, "side_by_side_dir": ".restore-{{ .Label }}",
 			}},

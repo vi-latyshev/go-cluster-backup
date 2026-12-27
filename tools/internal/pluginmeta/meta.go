@@ -80,10 +80,23 @@ type File struct {
 type Spec struct {
 	File     string // module-relative slash path of the literal
 	ID       string // the resolved id, as the generator records it
+	Factory  bool   // true when ID came from instances.ID(...)
 	Summary  string
 	Floor    bool
 	Requires []string
 	After    []string
+}
+
+var hostDirs = []string{"internal/plugins/cli"}
+
+// IsHostDir reports whether dir is a process host package or a subpackage under one.
+func IsHostDir(dir string) bool {
+	for _, root := range hostDirs {
+		if dir == root || strings.HasPrefix(dir, root+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // ApplyKind is the shape of a plugin's Apply function.
@@ -441,7 +454,7 @@ func (p *Package) resolveSpec(t *Tree) {
 		var err error
 		switch key.Name {
 		case "ID":
-			spec.ID, err = specID(decl.file, field.Value, t)
+			spec.ID, spec.Factory, err = specID(decl.file, field.Value, t)
 		case "Summary":
 			var ok bool
 			if spec.Summary, ok = StringLiteral(field.Value); !ok {
@@ -470,34 +483,34 @@ func (p *Package) resolveSpec(t *Tree) {
 
 // specID evaluates the one derivation of a plugin id: a literal for a
 // non-factory plugin, instances.ID(kind, type) for a factory.
-func specID(f *File, expr ast.Expr, t *Tree) (string, error) {
+func specID(f *File, expr ast.Expr, t *Tree) (string, bool, error) {
 	if literal, ok := StringLiteral(expr); ok {
-		return literal, nil
+		return literal, false, nil
 	}
 	call, ok := expr.(*ast.CallExpr)
 	if !ok {
-		return "", errors.New("must be a string literal or instances.ID(...)")
+		return "", false, errors.New("must be a string literal or instances.ID(...)")
 	}
 	selector, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok || selector.Sel.Name != "ID" {
-		return "", errors.New("must be a string literal or instances.ID(...)")
+		return "", false, errors.New("must be a string literal or instances.ID(...)")
 	}
 	alias, ok := selector.X.(*ast.Ident)
 	if !ok || !isInstances(f.Imports[alias.Name]) {
-		return "", errors.New("ID must come from the instances package")
+		return "", false, errors.New("ID must come from the instances package")
 	}
 	if len(call.Args) != 2 {
-		return "", errors.New("instances.ID takes a kind and a type")
+		return "", false, errors.New("instances.ID takes a kind and a type")
 	}
 	typ, ok := StringLiteral(call.Args[1])
 	if !ok {
-		return "", errors.New("type: must be a string literal")
+		return "", false, errors.New("type: must be a string literal")
 	}
 	kind, err := kindArgument(f, call.Args[0], t)
 	if err != nil {
-		return "", fmt.Errorf("kind: %w", err)
+		return "", false, fmt.Errorf("kind: %w", err)
 	}
-	return kind + "/" + typ, nil
+	return kind + "/" + typ, true, nil
 }
 
 // kindArgument evaluates the kind argument of instances.ID: a literal or

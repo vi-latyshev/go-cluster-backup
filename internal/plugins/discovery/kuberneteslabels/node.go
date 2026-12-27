@@ -38,14 +38,6 @@ type nodeState struct {
 	warned bool
 }
 
-// forgetNode drops the previous collect's node reads, so a retry pass sees the
-// cluster as it is now.
-func (s *state) forgetNode() {
-	s.node = nodeState{}
-	s.nodes = nil
-	s.placements = nil
-}
-
 // nodeName is the node name the environment carries, "" when the config names
 // no environment variable at all.
 func (s *state) nodeName() string {
@@ -65,30 +57,30 @@ func (s *state) nodeChecksOff() bool {
 // proof resolves this pod's node once per collect. errNoNode means node checks
 // are off, not that the cluster answered anything.
 func (s *state) proof(ctx context.Context) (nodeInfo, error) {
-	if s.node.listed {
-		return s.node.info, s.node.err
+	if s.run.node.listed {
+		return s.run.node.info, s.run.node.err
 	}
-	s.node.listed = true
+	s.run.node.listed = true
 	name := s.nodeName()
 	if name == "" {
-		s.node.err = errNoNode
+		s.run.node.err = errNoNode
 		return nodeInfo{}, errNoNode
 	}
-	s.node.info, s.node.err = s.nodeBy(ctx, name)
-	return s.node.info, s.node.err
+	s.run.node.info, s.run.node.err = s.nodeBy(ctx, name)
+	return s.run.node.info, s.run.node.err
 }
 
 // nodeBy reads one node — this writer's, or a declared peer's — and verifies
 // the API answered for the name that was asked.
 func (s *state) nodeBy(ctx context.Context, name string) (nodeInfo, error) {
-	if s.nodes == nil {
-		s.nodes = map[string]nodeResult{}
+	if s.run.nodes == nil {
+		s.run.nodes = map[string]nodeResult{}
 	}
-	if r, ok := s.nodes[name]; ok {
+	if r, ok := s.run.nodes[name]; ok {
 		return r.info, r.err
 	}
 	var r nodeResult
-	n, err := s.client.GetNode(ctx, name)
+	n, err := s.run.client.GetNode(ctx, name)
 	switch {
 	case err != nil:
 		r.err = fmt.Errorf("reading node %q: %w", name, err)
@@ -97,7 +89,7 @@ func (s *state) nodeBy(ctx context.Context, name string) (nodeInfo, error) {
 	default:
 		r.info = nodeInfo{name: name, labels: n.Metadata.Labels}
 	}
-	s.nodes[name] = r
+	s.run.nodes[name] = r
 	return r.info, r.err
 }
 
@@ -113,10 +105,10 @@ type nodeResult struct {
 // cluster without nodes, and a transient one says the API did not answer and
 // the discovery is read again.
 func (s *state) warnNodeUnreadable(err error) {
-	if s.node.warned {
+	if s.run.node.warned {
 		return
 	}
-	s.node.warned = true
+	s.run.node.warned = true
 	reason := err.Error()
 	switch class, _ := pluginerrors.ClassOf(err); class {
 	case pluginerrors.ClassPermanent:
@@ -204,15 +196,15 @@ func (s *state) claimPlacement(o object) (placement, error) {
 	if v.path == "" {
 		return placement{}, nil
 	}
-	own, proofErr := s.proof(s.ctx)
+	own, proofErr := s.proof(s.run.ctx)
 	p, err := s.volumePlacement(o, v, own, proofErr)
 	if err != nil {
 		return placement{}, err
 	}
-	if s.placements == nil {
-		s.placements = map[string]placement{}
+	if s.run.placements == nil {
+		s.run.placements = map[string]placement{}
 	}
-	s.placements[o.namespace+"/"+o.name] = p
+	s.run.placements[o.namespace+"/"+o.name] = p
 	return p, nil
 }
 
@@ -280,17 +272,17 @@ func (s *state) volumePlacement(o object, v volume, own nodeInfo, proofErr error
 // must resolve, never a default.
 func (s *state) affinityCandidates(o object, v volume) ([]string, error) {
 	var candidates []string
-	if affinityMatches(v.affinity, s.node.info) {
-		candidates = append(candidates, s.node.info.name)
+	if affinityMatches(v.affinity, s.run.node.info) {
+		candidates = append(candidates, s.run.node.info.name)
 	}
 	if !s.nodeScope {
 		return candidates, nil
 	}
 	for _, name := range s.writerNodes {
-		if name == s.node.info.name {
+		if name == s.run.node.info.name {
 			continue
 		}
-		node, err := s.nodeBy(s.ctx, name)
+		node, err := s.nodeBy(s.run.ctx, name)
 		if err != nil {
 			return nil, proofError(err,
 				fmt.Sprintf("%s: persistentvolume %q is pinned away from this node and node %q cannot be read to prove it is a declared peer", o.id(), o.volumeName, name),
@@ -356,10 +348,10 @@ func (s *state) mountingConflict(o object, own string) string {
 
 // mountingNodes is every node a Running pod that mounts the claim stands on.
 func (s *state) mountingNodes(o object) []string {
-	if s.acct == nil {
+	if s.run == nil || s.run.acct == nil {
 		return nil
 	}
-	return s.acct.mountNodes[o.namespace+"/"+o.name]
+	return s.run.acct.mountNodes[o.namespace+"/"+o.name]
 }
 
 func quoteNodes(nodes []string) string {

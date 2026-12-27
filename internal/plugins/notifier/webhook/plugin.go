@@ -2,7 +2,6 @@ package webhook
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/vi-latyshev/go-cluster-backup/internal/loader"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/instances"
@@ -24,7 +23,7 @@ func Apply(lr *loader.Registry, factories *instances.Registry) error {
 		Type:      "webhook",
 		Summary:   Spec.Summary,
 		Stability: instances.Stable,
-		Example: []byte(`{"url": "https://notify.example.com/backup", "endpoint_templates": false, ` +
+		Example: []byte(`{"url": "https://notify.example.com/backup", "ca_file": "", "endpoint_templates": false, ` +
 			`"method": "POST", "headers": {"Content-Type": "application/json"}, "body_format": "yaml", ` +
 			`"timeout": "10s", "success_status": [200, 202], "max_response_bytes": 512, ` +
 			`"events": {"run_finished": "{{ pick .Run.Outcome \"delivered\" \"Backup completed\" \"degraded\" \"Backup DEGRADED\" \"failed\" \"Backup FAILED\" }}\n` +
@@ -47,18 +46,7 @@ func Apply(lr *loader.Registry, factories *instances.Registry) error {
 				// same function set, so parsing it here cannot fail.
 				events[name] = must.Do(newMessage(name, tmpl))
 			}
-			client := &http.Client{
-				Timeout: cfg.Timeout.Std(),
-				// A receiver answering 3xx is a misconfigured endpoint: the
-				// body is not re-posted to wherever a Location header points.
-				// ErrUseLastResponse hands the 3xx back as an ordinary
-				// response, so it falls into the status classification below
-				// instead of looking like a transport failure.
-				CheckRedirect: func(*http.Request, []*http.Request) error {
-					return http.ErrUseLastResponse
-				},
-			}
-			return &Notifier{cfg: cfg, accepted: accepted, events: events, endpoint: newEndpoint(cfg), client: client, log: deps.Log}, nil
+			return &Notifier{cfg: cfg, accepted: accepted, events: events, endpoint: newEndpoint(cfg), log: deps.Log}, nil
 		},
 	})
 }

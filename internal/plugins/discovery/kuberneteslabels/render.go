@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"text/template"
 
 	"encoding/json/jsontext"
@@ -29,23 +30,32 @@ import (
 // functions reach the object they resolve against through this shared pointer,
 // which TemplateFuncs allocates and New fills in.
 type state struct {
-	ctx        context.Context
 	secretsDir string
 	pageSize   int
 	exclude    ExcludeConfig
-	opts       kubeapi.Options
-	client     *kubeapi.Client
+	lazy       *kubeapi.Lazy
 	rules      []preparedRule
 	log        *slog.Logger
-	object     *object
 	// nodeEnv, nodeScope and writerNodes are the node settings of this
 	// instance: the environment that names this pod's node, whether the proof
 	// scopes the discovery, and the declared set of writer nodes.
-	nodeEnv     string
-	nodeScope   bool
-	writerNodes []string
-	node        nodeState
-	nodes       map[string]nodeResult
+	nodeEnv        string
+	nodeScope      bool
+	writerNodes    []string
+	secretSubdirMu sync.Mutex
+	secretSubdir   string
+	run            *collectRun
+}
+
+// collectRun holds every piece of mutable state scoped to one Check or
+// Discover call. Creating a fresh value at entry and clearing it on return
+// ensures retries see current cluster state and nothing leaks between calls.
+type collectRun struct {
+	ctx    context.Context
+	client *kubeapi.Client
+	object *object
+	node   nodeState
+	nodes  map[string]nodeResult
 	// acct is the collect's own accounting while the claim rules run: the
 	// mounting pods an unpinned hostPath volume takes its node from.
 	acct *accounting
@@ -56,13 +66,25 @@ type state struct {
 	// volumes is each PersistentVolume as volumePath reads it, by name: the
 	// node path its data lives at ("") when it has none, the claim it is
 	// bound to, and the node affinity that says where the data is. Read once
-	// per collect by volumePath. listed says whether that read was attempted
-	// and volumeErr what it answered: one attempt per plugin call, so the
-	// objects after a failure share the error and its class instead of
+	// per collect by volumePath. volumeListed says whether that read was
+	// attempted and volumeErr what it answered: one attempt per plugin call,
+	// so the objects after a failure share the error and its class instead of
 	// hammering the API.
 	volumes      map[string]volume
 	volumeListed bool
 	volumeErr    error
+	secrets      map[string]secretResult
+	configMaps   map[string]configMapResult
+}
+
+type secretResult struct {
+	secret kubeapi.Secret
+	err    error
+}
+
+type configMapResult struct {
+	cm  kubeapi.ConfigMap
+	err error
 }
 
 // volume is one PersistentVolume as volumePath reads it: where its data lives
@@ -80,14 +102,6 @@ type volume struct {
 	// terms; affinity is those terms, ORed the way the API reads them.
 	pinned   bool
 	affinity []kubeapi.NodeSelectorTerm
-}
-
-// forgetVolumes drops the previous collect's listing: each collect reads the
-// volumes once, so a retry pass sees the cluster as it is now.
-func (s *state) forgetVolumes() {
-	s.volumes = nil
-	s.volumeListed = false
-	s.volumeErr = nil
 }
 
 // preparedRule is a validated rule with its source config parsed into the
@@ -171,10 +185,10 @@ func (o object) data() objectData {
 }
 
 func (s *state) current() (object, error) {
-	if s.object == nil {
+	if s.run == nil || s.run.object == nil {
 		return object{}, errors.New("no object is bound to this render")
 	}
-	return *s.object, nil
+	return *s.run.object, nil
 }
 
 func (s *state) fnLabel(name string) (string, error) {
@@ -295,14 +309,14 @@ func (s *state) claimVolume(o object) (volume, error) {
 // of this collect share the failure instead of each making the call execution
 // counts as one attempt.
 func (s *state) volumePaths() (map[string]volume, error) {
-	if s.volumeListed {
-		return s.volumes, s.volumeErr
+	if s.run.volumeListed {
+		return s.run.volumes, s.run.volumeErr
 	}
-	s.volumeListed = true
-	pvs, err := s.client.ListPVs(s.ctx, kubeapi.ListRequest{PageSize: s.pageSize})
+	s.run.volumeListed = true
+	pvs, err := s.run.client.ListPVs(s.run.ctx, kubeapi.ListRequest{PageSize: s.pageSize})
 	if err != nil {
-		s.volumeErr = fmt.Errorf("reading the persistent volumes: %w", err)
-		return nil, s.volumeErr
+		s.run.volumeErr = fmt.Errorf("reading the persistent volumes: %w", err)
+		return nil, s.run.volumeErr
 	}
 	paths := make(map[string]volume, len(pvs))
 	for _, pv := range pvs {
@@ -323,7 +337,7 @@ func (s *state) volumePaths() (map[string]volume, error) {
 		}
 		paths[pv.Metadata.Name] = v
 	}
-	s.volumes = paths
+	s.run.volumes = paths
 	return paths, nil
 }
 
@@ -427,45 +441,80 @@ func (s *state) fromEnvVar(o object, container int, e kubeapi.EnvVar) (envValue,
 	}
 }
 
-// secret and configMap read one referenced object; both name the object, the
-// container and the variable in every error, so a refused read points at the
-// rule that asked for it.
+// secret and configMap read one referenced object once per collect, cached by
+// namespace/name; both name the object, the container and the variable in every
+// error, so a refused read points at the rule that asked for it.
 func (s *state) secret(o object, container int, variable string, ref kubeapi.KeySelector) (kubeapi.Secret, error) {
-	secret, err := s.client.GetSecret(s.ctx, o.namespace, ref.Name)
-	if err != nil {
-		return kubeapi.Secret{}, fmt.Errorf("%s container %d: environment variable %q: secret %s/%s: %w", o.id(), container, variable, o.namespace, ref.Name, err)
+	key := o.namespace + "/" + ref.Name
+	if s.run.secrets == nil {
+		s.run.secrets = map[string]secretResult{}
 	}
-	return secret, nil
+	r, ok := s.run.secrets[key]
+	if !ok {
+		r.secret, r.err = s.run.client.GetSecret(s.run.ctx, o.namespace, ref.Name)
+		s.run.secrets[key] = r
+	}
+	if r.err != nil {
+		return kubeapi.Secret{}, fmt.Errorf("%s container %d: environment variable %q: secret %s/%s: %w", o.id(), container, variable, o.namespace, ref.Name, r.err)
+	}
+	return r.secret, nil
 }
 
 func (s *state) configMap(o object, container int, variable string, ref kubeapi.KeySelector) (kubeapi.ConfigMap, error) {
-	cm, err := s.client.GetConfigMap(s.ctx, o.namespace, ref.Name)
-	if err != nil {
-		return kubeapi.ConfigMap{}, fmt.Errorf("%s container %d: environment variable %q: configmap %s/%s: %w", o.id(), container, variable, o.namespace, ref.Name, err)
+	key := o.namespace + "/" + ref.Name
+	if s.run.configMaps == nil {
+		s.run.configMaps = map[string]configMapResult{}
 	}
-	return cm, nil
+	r, ok := s.run.configMaps[key]
+	if !ok {
+		r.cm, r.err = s.run.client.GetConfigMap(s.run.ctx, o.namespace, ref.Name)
+		s.run.configMaps[key] = r
+	}
+	if r.err != nil {
+		return kubeapi.ConfigMap{}, fmt.Errorf("%s container %d: environment variable %q: configmap %s/%s: %w", o.id(), container, variable, o.namespace, ref.Name, r.err)
+	}
+	return r.cm, nil
 }
 
-// clientFor resolves the API client once per discovery. collect calls it before
-// any listing or render, so every later use of s.client — the listings, the
-// Secret and ConfigMap reads, the volume listing — is of a client that is there.
-func (s *state) clientFor() error {
-	if s.client != nil {
-		return nil
-	}
-	client, err := kubeapi.New(s.opts)
+// clientFor resolves the API client through the lazy holder. Errors are marked
+// permanent because a missing environment variable or unreadable CA is config,
+// not a transient fault.
+func (s *state) clientFor() (*kubeapi.Client, error) {
+	client, err := s.lazy.Client()
 	if err != nil {
-		// Missing environment, an unreadable CA: config, not a transient fault.
-		return pluginerrors.Permanent(err)
+		return nil, pluginerrors.Permanent(err)
 	}
-	s.client = client
-	return nil
+	return client, nil
 }
 
-// writeSecretFile writes one resolved value under secrets_dir as a file only
-// this process can read and returns its path. The 0600 file mode and the 0700
-// directories are a security invariant, not a tunable: there is no config
-// field for either, and none may be added.
+// ensureSecretDir lazily creates one 0700 subdirectory under secretsDir for
+// this Discoverer instance. Deterministic paths inside it keep retry merges
+// intact until Close removes the subdirectory.
+func (s *state) ensureSecretDir() (string, error) {
+	s.secretSubdirMu.Lock()
+	defer s.secretSubdirMu.Unlock()
+	if s.secretSubdir != "" {
+		return s.secretSubdir, nil
+	}
+	err := os.MkdirAll(s.secretsDir, 0o700)
+	var sub string
+	if err == nil {
+		sub, err = os.MkdirTemp(s.secretsDir, "run-*")
+	}
+	if err == nil {
+		err = os.Chmod(sub, 0o700)
+	}
+	if err != nil {
+		return "", pluginerrors.Permanent(fmt.Errorf("prepare %s: %w", s.secretsDir, err))
+	}
+	s.secretSubdir = sub
+	return sub, nil
+}
+
+// writeSecretFile writes one resolved value under the instance's 0700 secret
+// subdirectory as a file only this process can read and returns its path. The
+// 0600 file mode and the 0700 directories are a security invariant, not a
+// tunable: there is no config field for either, and none may be added.
 //
 // Its failures are permanent: an unusable secrets path is a deployment fault
 // that another attempt answers the same way, and failing only the artifacts
@@ -480,7 +529,11 @@ func (s *state) writeSecretFile(v envValue) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(s.secretsDir, namespace, rel)
+	sub, err := s.ensureSecretDir()
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(sub, namespace, rel)
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", pluginerrors.Permanent(fmt.Errorf("prepare %s: %w", dir, err))
@@ -557,7 +610,7 @@ func parseNode(raw jsontext.Value, path string, funcs template.FuncMap) (*node, 
 		sort.Strings(keys)
 		out := make(map[string]*node, len(obj))
 		for _, k := range keys {
-			child, err := parseNode(obj[k], path+"/"+k, funcs)
+			child, err := parseNode(obj[k], configuration.AppendPointer(path, k), funcs)
 			if err != nil {
 				return nil, err
 			}
@@ -571,7 +624,7 @@ func parseNode(raw jsontext.Value, path string, funcs template.FuncMap) (*node, 
 		}
 		out := make([]*node, len(arr))
 		for i, v := range arr {
-			child, err := parseNode(v, fmt.Sprintf("%s/%d", path, i), funcs)
+			child, err := parseNode(v, configuration.AppendPointer(path, strconv.Itoa(i)), funcs)
 			if err != nil {
 				return nil, err
 			}

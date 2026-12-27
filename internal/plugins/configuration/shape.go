@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"encoding/json/jsontext"
@@ -112,19 +113,19 @@ func shape(t reflect.Type, raw jsontext.Value, path string) []error {
 			base, isElem := strings.CutSuffix(name, "[]")
 			ft, known := fieldType(t, base)
 			if !known {
-				errs = append(errs, fmt.Errorf("unknown field %s/%s", path, name))
+				errs = append(errs, fmt.Errorf("unknown field %s", AppendPointer(path, name)))
 				continue
 			}
 			if !isElem {
-				errs = append(errs, shape(ft, obj[name], path+"/"+name)...)
+				errs = append(errs, shape(ft, obj[name], AppendPointer(path, name))...)
 				continue
 			}
 			ft = derefField(ft)
 			if ft.Kind() != reflect.Slice {
-				errs = append(errs, fmt.Errorf("%s/%s: %s is not a list; the block fills the elements of one list field", path, name, base))
+				errs = append(errs, fmt.Errorf("%s: %s is not a list; the block fills the elements of one list field", AppendPointer(path, name), base))
 				continue
 			}
-			errs = append(errs, shape(ft.Elem(), obj[name], path+"/"+name)...)
+			errs = append(errs, shape(ft.Elem(), obj[name], AppendPointer(path, name))...)
 		}
 	case kind == kindObject && t.Kind() == reflect.Map:
 		obj, ok := ObjectOf(raw)
@@ -132,7 +133,7 @@ func shape(t reflect.Type, raw jsontext.Value, path string) []error {
 			return nil
 		}
 		for _, name := range sortedKeys(obj) {
-			errs = append(errs, shape(t.Elem(), obj[name], path+"/"+name)...)
+			errs = append(errs, shape(t.Elem(), obj[name], AppendPointer(path, name))...)
 		}
 	case kind == kindArray && (t.Kind() == reflect.Slice || t.Kind() == reflect.Array):
 		items, ok := arrayOf(raw)
@@ -140,7 +141,7 @@ func shape(t reflect.Type, raw jsontext.Value, path string) []error {
 			return nil
 		}
 		for i, item := range items {
-			errs = append(errs, shape(t.Elem(), item, fmt.Sprintf("%s/%d", path, i))...)
+			errs = append(errs, shape(t.Elem(), item, AppendPointer(path, strconv.Itoa(i)))...)
 		}
 	}
 	return errs
@@ -159,14 +160,14 @@ func CheckNulls(raw jsontext.Value, path string) []error {
 	if obj, ok := ObjectOf(raw); ok {
 		var errs []error
 		for _, name := range sortedKeys(obj) {
-			errs = append(errs, CheckNulls(obj[name], path+"/"+name)...)
+			errs = append(errs, CheckNulls(obj[name], AppendPointer(path, name))...)
 		}
 		return errs
 	}
 	if arr, ok := arrayOf(raw); ok {
 		var errs []error
 		for i, item := range arr {
-			errs = append(errs, CheckNulls(item, fmt.Sprintf("%s/%d", path, i))...)
+			errs = append(errs, CheckNulls(item, AppendPointer(path, strconv.Itoa(i)))...)
 		}
 		return errs
 	}
@@ -257,7 +258,7 @@ func fieldType(t reflect.Type, name string) (reflect.Type, bool) {
 // reported with its JSON-pointer path under path; no string is parsed as a
 // template. See CheckShape for the contract.
 func ShapeErrors(cfg reflect.Type, raw jsontext.Value, path string) error {
-	errs := missing(cfg, raw, path)
-	errs = append(errs, shape(cfg, raw, path)...)
-	return errors.Join(errs...)
+	missErrs, _ := walkPresence(cfg, raw, path)
+	missErrs = append(missErrs, shape(cfg, raw, path)...)
+	return errors.Join(missErrs...)
 }

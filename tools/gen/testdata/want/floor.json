@@ -2,7 +2,7 @@
   "plugins": [
     {
       "id": "cli",
-      "factory": true,
+      "factory": false,
       "floor": true,
       "imports": [
         "instances"

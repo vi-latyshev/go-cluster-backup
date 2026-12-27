@@ -122,6 +122,31 @@ func TestLiteralSecretPathsCoversEveryNodeForm(t *testing.T) {
 	}
 }
 
+// TestLiteralSecretPathsDirectlyInspectsChainAndIdentifier calls
+// literalSecretPaths without CheckTemplate so ChainNode and IdentifierNode
+// handling stays proven directly.
+func TestLiteralSecretPathsDirectlyInspectsChainAndIdentifier(t *testing.T) {
+	funcs := stubFuncs()
+	for _, tc := range []struct {
+		src     string
+		wantErr error
+	}{
+		{src: `{{ secret.X }}`, wantErr: errSecretArgument},
+		{src: `{{ (secret (printf "/%s" "a")).Missing }}`, wantErr: errSecretArgument},
+		{src: `{{ printf.X }}`, wantErr: nil},
+		{src: `{{ (printf "%s" "a").Missing }}`, wantErr: nil},
+	} {
+		tmpl, err := template.New("url").Option("missingkey=error").Funcs(funcs).Parse(tc.src)
+		if err != nil {
+			t.Fatalf("%s: parse failed: %v", tc.src, err)
+		}
+		got := literalSecretPaths(tmpl, map[string]struct{}{})
+		if !errors.Is(got, tc.wantErr) {
+			t.Errorf("%s: literalSecretPaths() = %v, want %v", tc.src, got, tc.wantErr)
+		}
+	}
+}
+
 // TestStubSecretReadsNothing: Validate parses with a function that answers an
 // empty value, so a parse bug can never turn validation into a file read.
 func TestStubSecretReadsNothing(t *testing.T) {

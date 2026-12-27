@@ -220,7 +220,7 @@ func runControlledSource(t *testing.T, src *controlledSource) (model.RunReport, 
 		"unclassified_error": "transient", "notifier_failure_is_fatal": false, "progress_interval": "0s",
 		"lease_wait": "0s", "lease_poll": "1ms", "holder_namespace_env": "", "holder_pod_env": "", "holder_uid_env": "",
 		"writer_identity": "",
-		"retry":           map[string]any{"attempts": 1, "initial_delay": "1ms", "max_delay": "1ms", "jitter": 0},
+		"retry":           map[string]any{"attempts": 1, "initial_delay": "1ms", "max_delay": "1ms", "max_retry_after": "2m", "jitter": 0},
 	} {
 		run[k] = v
 	}

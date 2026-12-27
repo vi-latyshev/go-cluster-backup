@@ -31,7 +31,7 @@ func schemaCommand(opts Options, reg *instances.Registry, defs *configuration.De
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}
-	doc := configSchema(descriptors(opts, reg), defs)
+	doc := configSchema(reg, defs)
 	// The document is built from Go types and strings: there is nothing in it
 	// JSON cannot carry.
 	b := must.Do(json.Marshal(doc, jsontext.WithIndent("  "), json.Deterministic(true)))
@@ -44,50 +44,110 @@ func schemaCommand(opts Options, reg *instances.Registry, defs *configuration.De
 // configSchema builds the schema of the whole file: the configuration envelope from
 // reflection, each instance section as one alternative per registered type of
 // its kind, every default read from the distribution's documents.
-func configSchema(descs []instances.Descriptor, defs *configuration.Defaults) map[string]any {
+func configSchema(reg *instances.Registry, defs *configuration.Defaults) map[string]any {
+	descs := reg.Descriptors()
 	byKind := map[string][]instances.Descriptor{}
 	for _, d := range descs {
 		byKind[d.Kind] = append(byKind[d.Kind], d)
 	}
-	root := typeObject(reflect.TypeFor[configuration.Config](), defs.Get(""))
+	root := typeObject(reflect.TypeFor[configuration.Config](), defs.Get(""), false)
 	props, _ := root["properties"].(map[string]any)
 	instance := reflect.TypeFor[configuration.Instance]()
-	props["discoveries"] = instanceMapSchema(instance, byKind["discovery"], defs)
-	props["sources"] = instanceMapSchema(reflect.TypeFor[configuration.SourceInstance](), byKind["source"], defs)
-	props["processors"] = instanceMapSchema(instance, byKind["processor"], defs)
-	props["storages"] = instanceMapSchema(reflect.TypeFor[configuration.StorageInstance](), byKind["storage"], defs)
-	props["notifiers"] = instanceMapSchema(instance, byKind["notifier"], defs)
+	sources := instanceMapSchema(reflect.TypeFor[configuration.SourceInstance](), byKind["source"], reg, defs)
+	props["discoveries"] = instanceMapSchema(instance, byKind["discovery"], reg, defs)
+	props["sources"] = sources
+	props["processors"] = instanceMapSchema(instance, byKind["processor"], reg, defs)
+	storages := instanceMapSchema(reflect.TypeFor[configuration.StorageInstance](), byKind["storage"], reg, defs)
+	overlayProp(storages["additionalProperties"].(map[string]any), "retention", retentionMapSchema(instance, byKind["retention"], reg, defs))
+	props["storages"] = storages
+	props["notifiers"] = instanceMapSchema(instance, byKind["notifier"], reg, defs)
 	if catalog := byKind["catalog"]; len(catalog) > 0 {
-		props["catalog"] = instanceAlternatives(instance, catalog, defs)
+		props["catalog"] = instanceAlternatives(instance, catalog, reg, defs)
 	}
+	stage, _ := props["stage"].(map[string]any)
+	stageProps, _ := stage["properties"].(map[string]any)
+	stageProps["sources"] = sources
+	plugins, _ := props["plugins"].(map[string]any)
+	pluginsProps, _ := plugins["properties"].(map[string]any)
+	pluginsProps["config"] = pluginsConfigSchema(reg, descs, defs)
 	root["$schema"] = "https://json-schema.org/draft/2020-12/schema"
 	root["title"] = "go-cluster-backup configuration"
 	root["description"] = "one configuration file as the strict decoder reads it after the distribution's defaults are merged under it: a member the schema does not list in `required` is filled from a defaults document when the file omits it"
 	return root
 }
 
+// retentionMapSchema builds the storages.*.retention object keyed by every
+// compiled model.RunKind value.
+func retentionMapSchema(inst reflect.Type, descs []instances.Descriptor, reg *instances.Registry, defs *configuration.Defaults) map[string]any {
+	props := make(map[string]any, len(model.RunKindValues))
+	for _, rk := range model.RunKindValues {
+		props[rk.Value] = instanceAlternatives(inst, descs, reg, defs)
+	}
+	return map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties":           props,
+	}
+}
+
+// pluginsConfigSchema builds plugins.config with partial schemas for every
+// compiled factory ID and provider ID.
+func pluginsConfigSchema(reg *instances.Registry, descs []instances.Descriptor, defs *configuration.Defaults) map[string]any {
+	props := map[string]any{}
+	for _, d := range descs {
+		if t, ok := reg.ConfigType(d.Kind, d.Type); ok {
+			props[d.ID] = configTypeSchema(t, defs.ConfigBlock(d.ID), true)
+		}
+	}
+	for _, id := range reg.ProviderIDs() {
+		if t, ok := reg.ProviderConfigType(id); ok {
+			props[id] = configTypeSchema(t, defs.ConfigBlock(id), true)
+		}
+	}
+	return map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties":           props,
+	}
+}
+
+// overlayProp replaces property name inside either every oneOf alternative or a
+// plain object schema.
+func overlayProp(schema map[string]any, name string, value map[string]any) {
+	if alts, ok := schema["oneOf"].([]any); ok {
+		for _, raw := range alts {
+			alt, _ := raw.(map[string]any)
+			altProps, _ := alt["properties"].(map[string]any)
+			altProps[name] = value
+		}
+		return
+	}
+	p, _ := schema["properties"].(map[string]any)
+	p[name] = value
+}
+
 // instanceMapSchema is the schema of one named-instance section: a map whose
 // every value is one of the registered types of that kind.
-func instanceMapSchema(inst reflect.Type, descs []instances.Descriptor, defs *configuration.Defaults) map[string]any {
-	return map[string]any{"type": "object", "additionalProperties": instanceAlternatives(inst, descs, defs)}
+func instanceMapSchema(inst reflect.Type, descs []instances.Descriptor, reg *instances.Registry, defs *configuration.Defaults) map[string]any {
+	return map[string]any{"type": "object", "additionalProperties": instanceAlternatives(inst, descs, reg, defs)}
 }
 
 // instanceAlternatives is one JSON Schema alternative per registered type: the
-// instance's own fields, its type pinned by const, and its config described by
-// that type's descriptor — the classification of the envelope fields coming
-// from the kind's `instance` block, the config's from the type's plugin block.
-func instanceAlternatives(inst reflect.Type, descs []instances.Descriptor, defs *configuration.Defaults) map[string]any {
+// instance's own fields, its type pinned by const, and its config reflected from
+// the registry's Go type — the classification of the envelope fields coming from
+// the kind's `instance` block, the config's from the type's plugin block.
+func instanceAlternatives(inst reflect.Type, descs []instances.Descriptor, reg *instances.Registry, defs *configuration.Defaults) map[string]any {
 	if len(descs) == 0 {
-		return typeObject(inst, nil)
+		return typeObject(inst, nil, false)
 	}
-	base := typeObject(inst, defs.InstanceBlock(descs[0].Kind))
+	base := typeObject(inst, defs.InstanceBlock(descs[0].Kind), false)
 	baseProps, _ := base["properties"].(map[string]any)
 	required, _ := base["required"].([]string)
 	alternatives := make([]any, 0, len(descs))
 	for _, d := range descs {
 		props := map[string]any{
 			"type":   map[string]any{"const": d.Type},
-			"config": pluginConfigSchema(d, defs.PluginBlock(d.Kind, d.Type)),
+			"config": pluginConfigSchema(reg, d, defs.PluginBlock(d.Kind, d.Type)),
 		}
 		for name, prop := range baseProps {
 			if name == "type" || name == "config" {
@@ -112,122 +172,48 @@ func instanceAlternatives(inst reflect.Type, descs []instances.Descriptor, defs 
 	return map[string]any{"oneOf": alternatives}
 }
 
-func pluginConfigSchema(d instances.Descriptor, block jsontext.Value) map[string]any {
-	if len(d.Fields) == 0 {
+func pluginConfigSchema(reg *instances.Registry, d instances.Descriptor, block jsontext.Value) map[string]any {
+	t, ok := reg.ConfigType(d.Kind, d.Type)
+	if !ok {
 		return map[string]any{}
 	}
-	return objectFromFields(d.Fields, block)
+	return configTypeSchema(t, block, false)
 }
 
-// objectFromFields renders one descriptor's fields as a JSON Schema object: a
-// field the deployment states is required, a field the document fills carries its
-// value as `default`.
-func objectFromFields(fields []instances.Field, block jsontext.Value) map[string]any {
-	obj, _ := configuration.ObjectOf(block)
-	props := map[string]any{}
-	required := make([]string, 0, len(fields))
-	for _, f := range fields {
-		val, has := obj[f.Name]
-		props[f.Name] = fieldSchema(f, val)
-		if has {
-			if len(f.Fields) == 0 {
-				s, _ := props[f.Name].(map[string]any)
-				s["default"] = jsontext.Value(val).Clone()
-			}
-			if f.Type == "jsontext.Value" {
-				// Opaque bytes a plugin decodes itself; present in the document,
-				// so never demanded of the deployment.
-				continue
-			}
+func configTypeSchema(t reflect.Type, block jsontext.Value, partial bool) map[string]any {
+	t = deref(t)
+	if t.Kind() != reflect.Struct || len(fieldsOf(t)) == 0 {
+		if partial && t.Kind() != reflect.Struct {
+			return schemaForKind(t, block, true)
 		}
-		if f.Required {
-			required = append(required, f.Name)
-		}
-	}
-	return map[string]any{
-		"type":                 "object",
-		"additionalProperties": false,
-		"properties":           props,
-		"required":             required,
-	}
-}
-
-// fieldSchema maps one descriptor field. The descriptor carries a Go type name,
-// so named scalars whose constraints live in plugin code describe as the closest
-// JSON kind and name their values in the doc.
-func fieldSchema(f instances.Field, block jsontext.Value) map[string]any {
-	s := schemaForTypeName(f.Type, f.Fields, block)
-	if f.Doc != "" {
-		s["description"] = f.Doc
-	}
-	if f.Secret {
-		s["x-secret"] = true
-	}
-	return s
-}
-
-func schemaForTypeName(name string, fields []instances.Field, block jsontext.Value) map[string]any {
-	switch name {
-	case "string":
-		return map[string]any{"type": "string"}
-	case "bool":
-		return map[string]any{"type": "boolean"}
-	case "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64":
-		return map[string]any{"type": "integer"}
-	case "float32", "float64":
-		return map[string]any{"type": "number"}
-	case "model.Duration", "configuration.Template":
-		// Both cross the wire as strings: "30s" and a template source.
-		return map[string]any{"type": "string"}
-	case "model.ByteSize":
-		return map[string]any{"type": []string{"integer", "string"}}
-	case "jsontext.Value":
-		return map[string]any{}
-	case "configuration.Secret":
-		return secretSchema()
-	case "pluginerrors.Class":
-		return map[string]any{"type": "string", "enum": []string{string(pluginerrors.ClassTransient), string(pluginerrors.ClassPermanent)}}
-	case "model.Importance":
-		return map[string]any{"type": "string", "enum": []string{string(model.ImportanceRequired), string(model.ImportanceBestEffort)}}
-	case "model.Sensitivity":
-		return map[string]any{"type": "string", "enum": []string{string(model.SensitivityPlain), string(model.SensitivitySecret)}}
-	}
-	switch {
-	case strings.HasPrefix(name, "[]"):
-		return map[string]any{"type": "array", "items": schemaForTypeName(strings.TrimPrefix(name, "[]"), fields, nil)}
-	case strings.HasPrefix(name, "map[") && strings.Contains(name, "]"):
-		value := name[strings.Index(name, "]")+1:]
-		return map[string]any{"type": "object", "additionalProperties": schemaForTypeName(value, fields, nil)}
-	case len(fields) > 0:
-		return objectFromFields(fields, block)
-	default:
-		// A named type the descriptor does not describe: its values are named
-		// in the doc, the schema accepts any JSON value.
 		return map[string]any{}
 	}
+	return typeObject(t, block, partial)
 }
 
-func secretSchema() map[string]any {
-	return map[string]any{
+func secretSchema(partial bool) map[string]any {
+	s := map[string]any{
 		"type":                 "object",
 		"additionalProperties": false,
 		"properties": map[string]any{
 			"file": map[string]any{"type": "string", "description": "path of a mounted secret file"},
 		},
-		"required": []string{"file"},
 		"x-secret": true,
 	}
+	if !partial {
+		s["required"] = []string{"file"}
+	}
+	return s
 }
 
 // typeObject renders one Go struct type as a JSON Schema object exactly the way
 // the strict decoder reads it after the merge: every exported member with a
-// JSON name is required when the deployment states it, carries `default` when the
-// defaults document fills it, and the whole object is refused for unknown
-// members.
-func typeObject(t reflect.Type, block jsontext.Value) map[string]any {
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
+// JSON name is required when the deployment states it (unless partial is true),
+// carries `default` when the defaults document fills it, and the whole object
+// is refused for unknown members. In partial mode, slice-of-struct fields with
+// exported fields also emit a `name[]` property matching configuration/shape.go.
+func typeObject(t reflect.Type, block jsontext.Value, partial bool) map[string]any {
+	t = deref(t)
 	obj, _ := configuration.ObjectOf(block)
 	props := map[string]any{}
 	required := []string{}
@@ -239,7 +225,15 @@ func typeObject(t reflect.Type, block jsontext.Value) map[string]any {
 				continue
 			}
 			val, has := obj[name]
-			props[name] = schemaForType(f.Type, f.Tag.Get("doc"), val)
+			props[name] = schemaForType(f.Type, f.Tag.Get("doc"), val, partial)
+			if partial {
+				ft := deref(f.Type)
+				if ft.Kind() == reflect.Slice {
+					if elem := deref(ft.Elem()); elem.Kind() == reflect.Struct && len(fieldsOf(elem)) > 0 {
+						props[name+"[]"] = schemaForType(elem, "", obj[name+"[]"], true)
+					}
+				}
+			}
 			if has {
 				if len(fieldsOf(f.Type)) == 0 {
 					s, _ := props[name].(map[string]any)
@@ -250,7 +244,7 @@ func typeObject(t reflect.Type, block jsontext.Value) map[string]any {
 					continue
 				}
 			}
-			if configuration.RequiredField(f) {
+			if !partial && configuration.RequiredField(f) {
 				required = append(required, name)
 			}
 		}
@@ -263,20 +257,21 @@ func typeObject(t reflect.Type, block jsontext.Value) map[string]any {
 	}
 }
 
-// schemaForType is typeObject's per-field half: the reflection path of the
-// configuration's own config sections, where the real Go type is available.
-func schemaForType(t reflect.Type, doc string, block jsontext.Value) map[string]any {
-	s := schemaForKind(t, block)
+// schemaForType is typeObject's per-field half: the single reflection path for
+// configuration sections, factory configs, and provider configs.
+func schemaForType(t reflect.Type, doc string, block jsontext.Value, partial bool) map[string]any {
+	s := schemaForKind(t, block, partial)
 	if doc != "" {
 		s["description"] = doc
+	}
+	if configuration.IsSecretType(t) {
+		s["x-secret"] = true
 	}
 	return s
 }
 
-func schemaForKind(t reflect.Type, block jsontext.Value) map[string]any {
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
+func schemaForKind(t reflect.Type, block jsontext.Value, partial bool) map[string]any {
+	t = deref(t)
 	switch t {
 	case reflect.TypeFor[model.Duration]():
 		return map[string]any{"type": "string", "description": "a duration string, e.g. \"30s\""}
@@ -286,7 +281,7 @@ func schemaForKind(t reflect.Type, block jsontext.Value) map[string]any {
 	case reflect.TypeFor[configuration.Template]():
 		return map[string]any{"type": "string"}
 	case reflect.TypeFor[configuration.Secret]():
-		return secretSchema()
+		return secretSchema(partial)
 	case reflect.TypeFor[jsontext.Value]():
 		return map[string]any{}
 	case reflect.TypeFor[pluginerrors.Class]():
@@ -307,22 +302,20 @@ func schemaForKind(t reflect.Type, block jsontext.Value) map[string]any {
 	case reflect.Float32, reflect.Float64:
 		return map[string]any{"type": "number"}
 	case reflect.Slice, reflect.Array:
-		return map[string]any{"type": "array", "items": schemaForKind(t.Elem(), nil)}
+		return map[string]any{"type": "array", "items": schemaForKind(t.Elem(), nil, partial)}
 	case reflect.Map:
-		return map[string]any{"type": "object", "additionalProperties": schemaForKind(t.Elem(), nil)}
+		return map[string]any{"type": "object", "additionalProperties": schemaForKind(t.Elem(), nil, partial)}
 	case reflect.Struct:
-		return typeObject(t, block)
+		return typeObject(t, block, partial)
 	default:
 		return map[string]any{}
 	}
 }
 
-// fieldsOf is fields() for the reflection path: the members of a struct type,
-// none for anything else — what tells a leaf from a structure.
+// fieldsOf returns the exported fields of a struct type, or nil for anything
+// else — what tells a leaf from a structure.
 func fieldsOf(t reflect.Type) []reflect.StructField {
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
+	t = deref(t)
 	if t.Kind() != reflect.Struct {
 		return nil
 	}

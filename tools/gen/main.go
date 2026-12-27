@@ -29,14 +29,6 @@ const (
 	floorName      = "floor.json"
 )
 
-// hostDirs are the process hosts: plugins that only dispatch roles. The
-// generator is repository tooling, so it knows their directories; the loader
-// never does.
-var hostDirs = map[string]bool{"internal/plugins/cli": true}
-
-// isHost reports whether one plugin is a process host.
-func isHost(p *plugin) bool { return hostDirs[p.dir] }
-
 // osExit is the one unprovokable exit seam: a test overrides it to observe the
 // exit code without ending the test process.
 var osExit = os.Exit

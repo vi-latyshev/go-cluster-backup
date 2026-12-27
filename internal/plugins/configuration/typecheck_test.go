@@ -238,6 +238,26 @@ func TestCheckTemplateReportsEveryDefinition(t *testing.T) {
 	}
 }
 
+// TestCheckTemplateUncalledDefinitionsAreSorted: uncalled definitions are
+// checked in lexicographical order so diagnostics stay deterministic.
+func TestCheckTemplateUncalledDefinitionsAreSorted(t *testing.T) {
+	src := `{{ define "zeta" }}{{ pick "x" "x" }}{{ end }}{{ define "alpha" }}{{ pick "x" "x" }}{{ end }}{{ define "mid" }}{{ pick "x" "x" }}{{ end }}`
+	err := CheckTemplate(parseTest(t, src, testExtras()), reflect.TypeFor[model.Event](), mergeCore(testExtras()))
+	if err == nil {
+		t.Fatal("broken uncalled definitions passed the checker")
+	}
+	msg := err.Error()
+	a := strings.Index(msg, "alpha:")
+	m := strings.Index(msg, "mid:")
+	z := strings.Index(msg, "zeta:")
+	if a < 0 || m < 0 || z < 0 {
+		t.Fatalf("refusal does not name all broken definitions:\n%s", msg)
+	}
+	if a >= m || m >= z {
+		t.Fatalf("uncalled definition errors out of order:\n%s", msg)
+	}
+}
+
 // TestEnumListsAreWellFormed: every list names values and a producer, and no
 // value repeats.
 func TestEnumListsAreWellFormed(t *testing.T) {

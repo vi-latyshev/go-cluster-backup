@@ -269,18 +269,51 @@ func TestSecretFileWriteFailure(t *testing.T) {
 	rule.Source.Config = map[string]any{"password": `{{ envFile 0 "PW" }}`}
 
 	secretsDir := t.TempDir()
-	// The path envFile resolves to is a directory: the file cannot be written.
-	target := filepath.Join(secretsDir, "ns", "secret-cred", "PW")
-	if err := os.MkdirAll(target, 0o700); err != nil {
-		t.Fatal(err)
+	d := newDiscovererIn(t, srv, secretsDir, 500, rule)
+	// First pass creates the per-instance run-* subdir.
+	if found := discover(t, d); len(found) != 1 || found[0].Problem != "" {
+		t.Fatalf("first Discover = %+v, want one rendered object", found)
 	}
-	found, err := newDiscovererIn(t, srv, secretsDir, 500, rule).Discover(context.Background())
-	if err != nil {
-		t.Fatalf("Discover = %v, want the problem scoped to its object", err)
+	subs, err := filepath.Glob(filepath.Join(secretsDir, "run-*"))
+	if err != nil || len(subs) != 1 {
+		t.Fatalf("Glob(run-*) = (%v, %v), want one subdir", subs, err)
 	}
-	if len(found) != 1 || !strings.Contains(found[0].Problem, target) {
-		t.Fatalf("found = %+v, want a Problem naming %s", found, target)
-	}
+	sub := subs[0]
+
+	t.Run("target path is a directory", func(t *testing.T) {
+		target := filepath.Join(sub, "ns", "secret-cred", "PW")
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(target, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		found, err := d.Discover(context.Background())
+		if err != nil {
+			t.Fatalf("Discover = %v, want the problem scoped to its object", err)
+		}
+		if len(found) != 1 || !strings.Contains(found[0].Problem, target) {
+			t.Fatalf("found = %+v, want a Problem naming %s", found, target)
+		}
+	})
+
+	t.Run("parent directory is a file", func(t *testing.T) {
+		nsPath := filepath.Join(sub, "ns")
+		if err := os.RemoveAll(nsPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(nsPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(nsPath, "secret-cred")
+		found, err := d.Discover(context.Background())
+		if err != nil {
+			t.Fatalf("Discover = %v, want the problem scoped to its object", err)
+		}
+		if len(found) != 1 || !strings.Contains(found[0].Problem, dir) {
+			t.Fatalf("found = %+v, want a Problem naming %s", found, dir)
+		}
+	})
 }
 
 // TestArtifactGroupFallback: the artifact group is a template too, and one that

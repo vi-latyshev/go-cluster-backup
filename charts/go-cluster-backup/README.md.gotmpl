@@ -20,7 +20,7 @@
 | ConfigMap | `<fullname>-config` | the configuration, mounted at `/etc/go-cluster-backup/config.yaml` |
 | ConfigMap | `catalog.name` (default `<fullname>-catalog`) | the writer lease the tool writes; no `data`, annotated `helm.sh/resource-policy: keep` |
 | ServiceAccount | `<fullname>` | |
-| ClusterRole + binding | `<fullname>` | `list` on pods, PVCs and PVs |
+| ClusterRole + binding | `<fullname>` | `list` on pods, PVCs and PVs; `get` on nodes (node-local placement proof) |
 | Role + binding | `<fullname>` | `get`/`list` on pods and Jobs, `list` on Events, in the release namespace (lease liveness and the previous-run report) |
 | Role + binding | `<fullname>-catalog` | `get`/`patch` on the catalog ConfigMap alone |
 | Role + binding | `<fullname>-secrets` | `get` on the Secrets in `rbac.secretNames` |

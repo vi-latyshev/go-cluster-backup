@@ -111,7 +111,7 @@ func importSet(imports []string) map[string]bool {
 // isHostDir reports whether a package is a process host, the split half the
 // composition root registers itself rather than through the hostless components.
 func isHostDir(dir string) bool {
-	return dir == cliPluginDir || strings.HasPrefix(dir, cliPluginDir+"/")
+	return pluginmeta.IsHostDir(dir)
 }
 
 // registersSpec reports whether the composition root registers the plugin the
@@ -293,6 +293,10 @@ func ruleFactoryIDs(r *repo, _ *generated) []string {
 	for _, p := range r.Packages {
 		if isKitDir(p.Dir) {
 			continue
+		}
+		if p.Spec != nil && !p.Spec.Factory && strings.Contains(p.Spec.ID, "/") {
+			findings = append(findings, fmt.Sprintf(
+				"%s: non-factory plugin ID %q must not contain '/'", p.Spec.File, p.Spec.ID))
 		}
 		for _, f := range p.Files {
 			derived := instancesIDLiterals(f)
@@ -553,7 +557,7 @@ func protocolDeclaration(f *pluginmeta.File, call *ast.CallExpr) bool {
 	switch selector.Sel.Name {
 	case "NewKind", "NewService":
 		return isLoader(importPath) || isInstances(importPath)
-	case "ID":
+	case "NewInputKind", "ID":
 		return isInstances(importPath)
 	default:
 		return false

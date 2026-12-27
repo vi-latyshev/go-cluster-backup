@@ -28,7 +28,7 @@ func testPlugin(t *testing.T) (*loader.Registry, *instances.Registry) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if descs := loader.All(lr, instances.Descriptors); len(descs) != 1 || descs[0].ID != gfs.Spec.ID {
+	if descs := loader.All(lr, loader.Selection{}, instances.Descriptors); len(descs) != 1 || descs[0].ID != gfs.Spec.ID {
 		t.Fatalf("descriptors %v, want only %q", descs, gfs.Spec.ID)
 	}
 	return lr, factories

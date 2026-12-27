@@ -181,6 +181,7 @@ func (s *Server) delayed(next http.Handler) http.Handler {
 				return
 			}
 		}
+		s.record(r)
 		next.ServeHTTP(w, r)
 	})
 }
@@ -518,7 +519,6 @@ func (s *Server) record(r *http.Request) {
 }
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request, resource, namespace string) {
-	s.record(r)
 	if s.refuse(r, w, resource) {
 		return
 	}
@@ -607,7 +607,7 @@ var acceptedFieldSelectors = map[string][]string{
 	"pods":                   {"metadata.name", "metadata.namespace", "status.phase"},
 	"persistentvolumeclaims": {"metadata.name", "metadata.namespace"},
 	"persistentvolumes":      {"metadata.name"},
-	"jobs":                   {},
+	"jobs":                   {"metadata.name", "metadata.namespace"},
 	"events":                 {"metadata.name", "metadata.namespace", "involvedObject.uid", "involvedObject.kind"},
 }
 
@@ -712,7 +712,6 @@ func matchesSelector(selector string, labels map[string]string) bool {
 }
 
 func (s *Server) handleSecret(w http.ResponseWriter, r *http.Request) {
-	s.record(r)
 	namespace, name := r.PathValue("namespace"), r.PathValue("name")
 	if s.refuse(r, w, "secrets/"+namespace+"/"+name, "secrets") {
 		return
@@ -737,7 +736,6 @@ func (s *Server) handleSecret(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConfigMapGet(w http.ResponseWriter, r *http.Request) {
-	s.record(r)
 	namespace, name := r.PathValue("namespace"), r.PathValue("name")
 	if s.refuse(r, w, "configmaps/"+namespace+"/"+name, "configmaps") {
 		return
@@ -757,7 +755,6 @@ func (s *Server) handleConfigMapGet(w http.ResponseWriter, r *http.Request) {
 // else — annotations, labels, binaryData — is left as it is, and a
 // resourceVersion in the patch is a precondition.
 func (s *Server) handleConfigMapPatch(w http.ResponseWriter, r *http.Request) {
-	s.record(r)
 	namespace, name := r.PathValue("namespace"), r.PathValue("name")
 	if s.refuse(r, w, "configmaps/"+namespace+"/"+name, "configmaps") {
 		return
@@ -821,7 +818,6 @@ func (s *Server) handleConfigMapPatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConfigMapPut(w http.ResponseWriter, r *http.Request) {
-	s.record(r)
 	namespace, name := r.PathValue("namespace"), r.PathValue("name")
 	if s.refuse(r, w, "configmaps/"+namespace+"/"+name, "configmaps") {
 		return

@@ -79,7 +79,7 @@ func TestR7_M11_OriginalPipelineIndices(t *testing.T) {
 				cfg["stage"] = map[string]any{"dir": t.TempDir(), "degraded_exit_code": 3, "failed_exit_code": 7,
 					"sources": map[string]any{"alpha": si}}
 			},
-			want: `/stage.sources/alpha/pipeline/0: unknown processor instance "ghost_processor"`,
+			want: `/stage/sources/alpha/pipeline/0: unknown processor instance "ghost_processor"`,
 		},
 	}
 	for _, tc := range cases {

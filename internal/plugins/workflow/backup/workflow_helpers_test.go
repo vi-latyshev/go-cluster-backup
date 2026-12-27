@@ -50,7 +50,7 @@ func withRestore(t *testing.T, cfg map[string]any, order ...string) map[string]a
 		"spool_reserve_bytes": 0,
 		"storage_order":       order,
 		"unclassified_error":  "transient",
-		"retry":               map[string]any{"attempts": 3, "initial_delay": "1ms", "max_delay": "5ms", "jitter": 0},
+		"retry":               map[string]any{"attempts": 3, "initial_delay": "1ms", "max_delay": "5ms", "jitter": 0, "max_retry_after": "2m"},
 	}
 	return cfg
 }

@@ -143,7 +143,7 @@ func newStorage(ctx context.Context, cfg Config, _ instances.Deps, _ storage.Bui
 	if cfg.RequestTimeout <= 0 {
 		return nil, fmt.Errorf("request_timeout must be positive, got %s", cfg.RequestTimeout)
 	}
-	return &Storage{cfg: cfg, checksum: checksum, http: awshttp.NewBuildableClient()}, nil
+	return &Storage{cfg: cfg, checksum: checksum, http: awshttp.NewBuildableClient().Freeze()}, nil
 }
 
 type Storage struct {
@@ -158,6 +158,14 @@ type Storage struct {
 	// declares — the shape Get's own length guard exists for, and one no real
 	// transport produces.
 	http aws.HTTPClient
+}
+
+// Close releases idle connections owned by this storage's HTTP client.
+func (s *Storage) Close() error {
+	if c, ok := s.http.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+	return nil
 }
 
 func (s *Storage) Describe(ctx context.Context) (storage.StorageTraits, error) {
@@ -513,19 +521,7 @@ func retryAfterHint(err error) time.Duration {
 	if !errors.As(err, &respErr) || respErr.Response == nil {
 		return 0
 	}
-	v := respErr.Response.Header.Get("Retry-After")
-	if v == "" {
-		return 0
-	}
-	if secs, err := time.ParseDuration(v + "s"); err == nil && secs >= 0 {
-		return secs
-	}
-	if t, err := http.ParseTime(v); err == nil {
-		if d := time.Until(t); d > 0 {
-			return d
-		}
-	}
-	return 0
+	return pluginerrors.ParseRetryAfter(respErr.Response.Header.Get("Retry-After"))
 }
 
 // etagMD5 returns the ETag as an md5 hex when the service's ETag is the object's

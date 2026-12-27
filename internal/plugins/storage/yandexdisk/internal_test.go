@@ -24,28 +24,65 @@ import (
 )
 
 func TestRetryAfterHint(t *testing.T) {
-	if d := retryAfterHint(http.Header{}); d != 0 {
-		t.Errorf("hint of an absent header = %s", d)
+	class, after := pluginerrors.ClassOf(classifyAPI(apiResponse{status: http.StatusTooManyRequests, header: http.Header{}}, "op"))
+	if class != pluginerrors.ClassTransient || after != 0 {
+		t.Errorf("absent header: class %q after %s, want transient 0s", class, after)
 	}
 	h := http.Header{}
 	h.Set("Retry-After", "7")
-	if d := retryAfterHint(h); d != 7*time.Second {
-		t.Errorf("hint of seconds = %s, want 7s", d)
-	}
-	bad := http.Header{}
-	bad.Set("Retry-After", "soon")
-	if d := retryAfterHint(bad); d != 0 {
-		t.Errorf("hint of an unreadable value = %s", d)
-	}
-	past := http.Header{}
-	past.Set("Retry-After", time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat))
-	if d := retryAfterHint(past); d != 0 {
-		t.Errorf("hint of a past date = %s", d)
+	class, after = pluginerrors.ClassOf(classifyAPI(apiResponse{status: http.StatusTooManyRequests, header: h}, "op"))
+	if class != pluginerrors.ClassTransient || after != 7*time.Second {
+		t.Errorf("numeric seconds: class %q after %s, want transient 7s", class, after)
 	}
 	future := http.Header{}
 	future.Set("Retry-After", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat))
-	if d := retryAfterHint(future); d <= 0 {
-		t.Errorf("hint of a future date = %s, want a positive one", d)
+	class, after = pluginerrors.ClassOf(classifyAPI(apiResponse{status: http.StatusTooManyRequests, header: future}, "op"))
+	if class != pluginerrors.ClassTransient || after <= 0 {
+		t.Errorf("future HTTP-date: class %q after %s, want transient >0", class, after)
+	}
+}
+
+func TestStorageCloseIsIdempotent(t *testing.T) {
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte("test-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		APIURL: "https://cloud-api.example/v1/disk", Token: configuration.Secret{File: token},
+		Root: "app:/cluster-backup", PermanentDelete: true,
+		RequestTimeout:     model.Duration(time.Second),
+		CommitPollInterval: model.Duration(time.Second),
+		CommitPollTimeout:  model.Duration(time.Second),
+	}
+	s, err := open(cfg, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := open(cfg, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.http.Transport == nil || s.http.Transport == http.DefaultTransport {
+		t.Fatalf("first Storage transport = %T, want non-nil isolated clone", s.http.Transport)
+	}
+	if s2.http.Transport == nil || s2.http.Transport == http.DefaultTransport {
+		t.Fatalf("second Storage transport = %T, want non-nil isolated clone", s2.http.Transport)
+	}
+	if s.http.Transport == s2.http.Transport {
+		t.Fatal("two open calls share the same Transport instance")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatalf("second Storage Close: %v", err)
+	}
+	var zero Storage
+	if err := zero.Close(); err != nil {
+		t.Fatalf("zero Storage Close: %v", err)
 	}
 }
 

@@ -42,10 +42,11 @@ type Options struct {
 // secret-named fields typed configuration.Secret, a constructor that succeeds, and
 // an idempotent Close.
 //
-// The secret rule: a field whose JSON name mentions a token, secret, password or
-// credential — unless it ends in _file or _path, a location rather than a value —
-// must be typed configuration.Secret. One direction only: any other field may be
-// Secret too.
+// The secret rule: a field whose JSON name mentions a token, secret, password,
+// passwd, passphrase, credential, api_key, private_key, signing_key, access_key,
+// bearer or dsn — unless it ends in _file or _path, a location rather than a
+// value — must be typed configuration.Secret. One direction only: any other
+// field may be Secret too.
 func CheckSpec(t *testing.T, r *instances.Registry) {
 	t.Helper()
 	checkSpec(t, r, Options{})
@@ -174,7 +175,7 @@ func walkFields(fs []instances.Field, fn func(instances.Field) error) error {
 	return nil
 }
 
-var secretNameRe = regexp.MustCompile(`(?i)(tokens?|secrets?|passwords?|passwds?|credentials?)`)
+var secretNameRe = regexp.MustCompile(`(?i)(tokens?|secrets?|passwords?|passwds?|passphrases?|credentials?|api_keys?|private_keys?|signing_keys?|access_keys?|bearer|dsn)`)
 
 func secretNamed(name string) bool {
 	lower := strings.ToLower(name)

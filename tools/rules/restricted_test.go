@@ -16,6 +16,7 @@ func TestC2_RestrictedSymbols(t *testing.T) {
 import "example.test/app/internal/plugins/storage"
 
 var _ = storage.Build
+var _ = storage.BuildActive
 var _ = storage.Register
 var _ = storage.AddFactory
 `,
@@ -23,12 +24,13 @@ var _ = storage.AddFactory
 		findings := ruleRestrictedSymbols(scanned, nil)
 		for _, want := range []string{
 			"storage.Build is restricted to internal/plugins/storage/**",
+			"storage.BuildActive is restricted to internal/plugins/storage/**",
 			"storage.Register is restricted to internal/plugins/storage/**",
 			"storage.AddFactory is restricted to internal/plugins/storage/**",
 		} {
 			wantFinding(t, findings, want)
 		}
-		if len(findings) != 3 {
+		if len(findings) != 4 {
 			t.Fatalf("findings = %v", findings)
 		}
 	})
@@ -39,10 +41,17 @@ var _ = storage.AddFactory
 import "example.test/app/internal/plugins/storage/guard"
 
 var _ = guard.Build
+var _ = guard.BuildActive
 `,
 		})
 		findings := ruleRestrictedSymbols(scanned, nil)
-		if len(findings) != 1 || !strings.Contains(findings[0], "guard.Build is restricted to internal/plugins/assembly and internal/plugins/cli") {
+		for _, want := range []string{
+			"guard.Build is restricted to internal/plugins/assembly and internal/plugins/cli",
+			"guard.BuildActive is restricted to internal/plugins/assembly and internal/plugins/cli",
+		} {
+			wantFinding(t, findings, want)
+		}
+		if len(findings) != 2 {
 			t.Fatalf("findings = %v", findings)
 		}
 	})
@@ -131,6 +140,7 @@ var _ = guard.Admit
 import "example.test/app/internal/plugins/storage"
 
 var _ = storage.Build
+var _ = storage.BuildActive
 var _ = storage.Register
 var _ = storage.AddFactory
 `,
@@ -141,6 +151,7 @@ import (
 )
 
 var _ = guard.Build
+var _ = guard.BuildActive
 var _ guard.Destination
 
 func remove(d guard.Destination) { _ = d.Remover().Delete }
@@ -161,6 +172,7 @@ var _ guard.Destination
 import "example.test/app/internal/plugins/storage/guard"
 
 var _ = guard.Build
+var _ = guard.BuildActive
 `,
 		})
 		if findings := ruleRestrictedSymbols(scanned, nil); len(findings) != 0 {

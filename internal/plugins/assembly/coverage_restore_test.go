@@ -33,7 +33,7 @@ func restoreSection(t *testing.T, order ...string) map[string]any {
 	return map[string]any{
 		"spool_dir": t.TempDir(), "spool_reserve_bytes": 0, "storage_order": order,
 		"unclassified_error": "transient",
-		"retry":              map[string]any{"attempts": 3, "initial_delay": "1ms", "max_delay": "5ms", "jitter": 0},
+		"retry":              map[string]any{"attempts": 3, "initial_delay": "1ms", "max_delay": "5ms", "jitter": 0, "max_retry_after": "2m"},
 	}
 }
 
@@ -234,5 +234,76 @@ func TestResolveTargetPicksTheUnitUnderTheEnvelope(t *testing.T) {
 	}
 	if !unpicked.closed || !parent.closed {
 		t.Fatalf("the scope left instances behind: unpicked closed=%v parent closed=%v", unpicked.closed, parent.closed)
+	}
+}
+
+type cancelUnitsSource struct {
+	trackedSource
+	cancel context.CancelFunc
+}
+
+func (s *cancelUnitsSource) Units(context.Context) ([]source.Unit, error) {
+	s.cancel()
+	return s.UnitList, nil
+}
+
+func TestResolveTargetRollbackClosesOnCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	w, e := discoveredRig(t, discovery.Found{
+		Name: "vpn", Type: "fake", Config: jsontext.Value(`{}`),
+		Artifact: model.Artifact{Name: "vpn"},
+	})
+	parent := &cancelUnitsSource{
+		trackedSource: trackedSource{
+			fakeSource: fakeSource{UnitList: []source.Unit{{Name: "cache", Config: jsontext.Value(`{}`)}}},
+		},
+		cancel: cancel,
+	}
+	w.ExtraSources["vpn"] = parent
+
+	tgt, closer, err := e.ResolveTarget(ctx, "discovered", "vpn/db")
+	if err == nil || !strings.Contains(err.Error(), `holds no artifact "vpn/db"`) {
+		t.Fatalf("ResolveTarget = %+v, %v, want missing unit error", tgt, err)
+	}
+	if closer != nil {
+		t.Fatal("a refused resolution returned a closer")
+	}
+	if ctx.Err() != context.Canceled {
+		t.Fatalf("ctx.Err() = %v, want context.Canceled", ctx.Err())
+	}
+	if !parent.closed {
+		t.Fatal("error rollback did not close tracked target source after context cancel")
+	}
+}
+
+func TestResolveTargetCloseScopeClosesAfterCallerCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	w, e := discoveredRig(t, discovery.Found{
+		Name: "vpn", Type: "fake", Config: jsontext.Value(`{}`),
+		Artifact: model.Artifact{Name: "vpn"},
+	})
+	parent := &trackedSource{fakeSource: fakeSource{UnitList: []source.Unit{
+		{Name: "db", Config: jsontext.Value(`{}`)},
+		{Name: "cache", Config: jsontext.Value(`{}`)},
+	}}}
+	w.ExtraSources["vpn"] = parent
+	unpicked := &trackedSource{}
+	w.ExtraSources["vpn/db"] = unpicked
+
+	tgt, closer, err := e.ResolveTarget(ctx, "discovered", "vpn/cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tgt.Type != "fake" || tgt.Source == nil {
+		t.Fatalf("the resolved unit = %+v, want the cache source", tgt)
+	}
+	cancel()
+	if err := closer.Close(); err != nil {
+		t.Fatalf("closing scope after caller cancel: %v", err)
+	}
+	if !unpicked.closed || !parent.closed {
+		t.Fatalf("closeScope left instances behind after cancel: unpicked closed=%v parent closed=%v", unpicked.closed, parent.closed)
 	}
 }

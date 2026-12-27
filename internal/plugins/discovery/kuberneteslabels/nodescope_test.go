@@ -733,11 +733,11 @@ func TestNodeGetFailureNeverDisablesTheCheck(t *testing.T) {
 			t.Fatalf("claim = %+v, want the unprovable node refused with its remedy", f)
 		}
 	}
-	// The node is asked once per collect and its failure is one warning per
-	// collect: two objects describing one missing grant must not read as two
-	// incidents. Check and Discover are two collects, hence two lines.
-	if got := strings.Count(logs.String(), "cannot prove this pod's node"); got != 2 {
-		t.Fatalf("warning count = %d in %q, want one per collect", got, logs.String())
+	// The node is asked once per Discover and its failure is one warning: two
+	// objects describing one missing grant must not read as two incidents.
+	// Check is list-only and skips claim volume rendering.
+	if got := strings.Count(logs.String(), "cannot prove this pod's node"); got != 1 {
+		t.Fatalf("warning count = %d in %q, want 1", got, logs.String())
 	}
 }
 

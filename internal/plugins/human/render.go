@@ -38,8 +38,8 @@ func LineEvent(at time.Time, prefix string, ev Event, debug bool) string {
 
 // render is the table: one case per event name, each composing the sentence
 // from the attributes it names. An event name with no case renders as the name
-// plus its text attributes, so a new event is readable before its case is
-// written — never silently blank.
+// plus its human-facing attributes, so a new event is readable before its case
+// is written — never silently blank.
 func render(ev Event) string {
 	b := bagOf(ev)
 	switch ev.Name {
@@ -179,12 +179,14 @@ func render(ev Event) string {
 	return fallback(ev)
 }
 
-// fallback renders an event with no case: its name and its text attributes, so
-// a new event is readable the moment it is emitted.
+// fallback renders an event with no case: its name and its human-facing
+// attributes (text, count, size, duration), leaving debug-only keys and digests
+// to machine().
 func fallback(ev Event) string {
 	parts := []string{ev.Name}
 	for _, a := range ev.Attrs {
-		if a.Kind == KText || a.Kind == KCount {
+		switch a.Kind {
+		case KText, KCount, KSize, KDuration:
 			parts = append(parts, a.Key+"="+valueOf(a))
 		}
 	}

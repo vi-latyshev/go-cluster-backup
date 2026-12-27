@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -272,16 +273,17 @@ func slowTransient(context.Context, int) (struct{}, error) {
 
 // TestAttemptWithinStopsBeforeTheDeadline: a retry whose wait plus one call's
 // bound would cross the caller's deadline is not started — the last error comes
-// back at once — while Attempt keeps the ladder and is cut by the deadline
-// itself. With attempts at t=0, 15s and 35s (each call taking 10s), the bounded
-// ladder returns the transient error at t=45s and the unbounded one sleeps into
-// t=60s and returns the deadline.
+// back at once — while Attempt keeps retrying whenever the wait itself ends
+// before the deadline. With attempts at t=0, 15s and 35s (each call taking 10s)
+// against a 70s deadline, the bounded ladder skips at t=45s (left=25s, wait=20s,
+// bound=10s) and returns the transient error, while Attempt fits the 20s wait
+// and runs attempt 4 at t=65s.
 func TestAttemptWithinStopsBeforeTheDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		o := Options{Attempts: 4, Initial: 5 * time.Second, Max: 40 * time.Second,
 			Unclassified: pluginerrors.ClassTransient}
 		run := func(within bool) (calls int, took time.Duration, err error) {
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 70*time.Second)
 			defer cancel()
 			start := time.Now()
 			fn := func(ctx context.Context, _ int) (struct{}, error) {
@@ -305,11 +307,11 @@ func TestAttemptWithinStopsBeforeTheDeadline(t *testing.T) {
 		}
 
 		calls, took, err = run(false)
-		if calls != 3 || took != 60*time.Second {
-			t.Fatalf("Attempt made %d calls and returned at %s, want 3 calls cut at 60s", calls, took)
+		if calls != 4 || took != 75*time.Second {
+			t.Fatalf("Attempt made %d calls and returned at %s, want 4 calls finishing at 75s", calls, took)
 		}
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Attempt returned %v, want the deadline", err)
+		if class, _ := pluginerrors.ClassOf(err); class != pluginerrors.ClassTransient {
+			t.Fatalf("Attempt returned %v (%q), want the last transient error", err, class)
 		}
 	})
 }
@@ -391,9 +393,93 @@ func TestAttemptWithinLogsTheSkippedRetry(t *testing.T) {
 	if calls != 1 || err == nil {
 		t.Fatalf("%d calls, err %v; want the one attempt's error", calls, err)
 	}
-	for _, want := range []string{"retry.skipped", "notify ops"} {
+	for _, want := range []string{"level=" + slog.LevelWarn.String(), "retry.skipped", "notify ops"} {
 		if !strings.Contains(logged.String(), want) {
 			t.Fatalf("log %q does not carry %q", logged.String(), want)
 		}
+	}
+}
+
+func TestAttemptSkipsWaitExceedingDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		o := Options{Attempts: 2, Initial: 10 * time.Second, Max: 10 * time.Second,
+			Unclassified: pluginerrors.ClassTransient}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		orig := pluginerrors.Transient(errors.New("would hit deadline"))
+		start := time.Now()
+		calls := 0
+		_, err := Attempt(ctx, o, "t", func(context.Context, int) (struct{}, error) {
+			calls++
+			return struct{}{}, orig
+		})
+		if calls != 1 || time.Since(start) != 0 || !errors.Is(err, orig) {
+			t.Fatalf("wait==left: calls=%d took=%s err=%v; want 1 call immediately with original error", calls, time.Since(start), err)
+		}
+
+		// bound == 0 must also require left > after instead of sleeping into DeadlineExceeded.
+		start = time.Now()
+		calls = 0
+		_, err = AttemptWithin(ctx, o, "t", 0, func(context.Context, int) (struct{}, error) {
+			calls++
+			return struct{}{}, orig
+		})
+		if calls != 1 || time.Since(start) != 0 || !errors.Is(err, orig) {
+			t.Fatalf("AttemptWithin bound==0 wait==left: calls=%d took=%s err=%v; want 1 call immediately with original error", calls, time.Since(start), err)
+		}
+
+		maxHint := pluginerrors.RetryAfter(errors.New("far future"), math.MaxInt64)
+		o.Jitter = 0.5
+		start = time.Now()
+		calls = 0
+		_, err = Attempt(ctx, o, "t", func(context.Context, int) (struct{}, error) {
+			calls++
+			return struct{}{}, maxHint
+		})
+		if calls != 1 || time.Since(start) != 0 || !errors.Is(err, maxHint) {
+			t.Fatalf("MaxInt64 hint: calls=%d took=%s err=%v; want 1 call immediately with original error", calls, time.Since(start), err)
+		}
+	})
+}
+
+func TestRetryAfterAboveMaxRetryAfterIsSkippedWithoutShortening(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logged bytes.Buffer
+		o := Options{
+			Attempts:      3,
+			Initial:       time.Second,
+			Max:           5 * time.Second,
+			MaxRetryAfter: 2 * time.Minute,
+			Unclassified:  pluginerrors.ClassTransient,
+			Log:           slog.New(slog.NewTextHandler(&logged, nil)),
+		}
+		orig := pluginerrors.RetryAfter(errors.New("throttled"), 3*time.Minute)
+		start := time.Now()
+		calls := 0
+		_, err := Attempt(context.Background(), o, "upload part", func(context.Context, int) (struct{}, error) {
+			calls++
+			return struct{}{}, orig
+		})
+		if calls != 1 || time.Since(start) != 0 || !errors.Is(err, orig) {
+			t.Fatalf("calls=%d took=%s err=%v; want 1 call immediately with original error", calls, time.Since(start), err)
+		}
+		for _, want := range []string{"level=" + slog.LevelWarn.String(), "retry.skipped", "upload part", "max"} {
+			if !strings.Contains(logged.String(), want) {
+				t.Fatalf("log %q does not carry %q", logged.String(), want)
+			}
+		}
+	})
+}
+
+func TestBackoffAndUpwardJitterOverflowSaturation(t *testing.T) {
+	o := Options{Initial: math.MaxInt64/2 + 1, Max: math.MaxInt64}
+	if got := o.backoff(100); got != math.MaxInt64 {
+		t.Fatalf("backoff(100) = %d, want math.MaxInt64", got)
+	}
+	if got := jitteredBackoff(math.MaxInt64, 0.5, 1.0); got != math.MaxInt64 {
+		t.Fatalf("jitteredBackoff = %d, want math.MaxInt64", got)
+	}
+	if got := addUpwardJitter(math.MaxInt64-5, 0.5, 0.5); got != math.MaxInt64 {
+		t.Fatalf("addUpwardJitter = %d, want math.MaxInt64", got)
 	}
 }

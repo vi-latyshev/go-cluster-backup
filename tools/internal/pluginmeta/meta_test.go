@@ -155,6 +155,16 @@ func TestM9_CorpusMetadata(t *testing.T) {
 	if !byID["cli"].Spec.Floor {
 		t.Error("the CLI host must declare Floor")
 	}
+	for _, id := range []string{"notifier/webhook", "source/files", "source/postgres"} {
+		if !byID[id].Spec.Factory {
+			t.Errorf("%s must mark Spec.Factory", id)
+		}
+	}
+	for _, id := range []string{"cli", "configuration", "errors", "instances", "model", "reporting", "kit"} {
+		if byID[id].Spec.Factory {
+			t.Errorf("%s must not mark Spec.Factory", id)
+		}
+	}
 	if want := []string{"model"}; !reflect.DeepEqual(byID["notifier/webhook"].Spec.Requires, want) {
 		t.Errorf("webhook requires = %v, want %v", byID["notifier/webhook"].Spec.Requires, want)
 	}
@@ -384,8 +394,9 @@ func TestSpecResolution(t *testing.T) {
 		tree := readFixture(t, map[string]string{
 			"internal/plugins/p/plugin.go": "package p\n\nimport (\n\t\"example.test/app/internal/loader\"\n\t\"example.test/app/internal/plugins/instances\"\n)\n\nvar Spec = loader.Spec{ID: instances.ID(\"source\", \"files\"), Summary: \"p\"}\n",
 		})
-		if got := packageBySuffix(t, tree, "p").Spec.ID; got != "source/files" {
-			t.Errorf("id = %q, want source/files", got)
+		spec := packageBySuffix(t, tree, "p").Spec
+		if spec.ID != "source/files" || !spec.Factory {
+			t.Errorf("spec = %+v, want id source/files with Factory=true", spec)
 		}
 	})
 	t.Run("kind from another package resolves", func(t *testing.T) {
@@ -393,8 +404,18 @@ func TestSpecResolution(t *testing.T) {
 			"internal/plugins/p/plugin.go":      "package p\n\nimport (\n\t\"example.test/app/internal/loader\"\n\t\"example.test/app/internal/plugins/instances\"\n\t\"example.test/app/internal/plugins/source\"\n)\n\nvar Spec = loader.Spec{ID: instances.ID(source.Kind.Name(), \"files\"), Summary: \"p\"}\n",
 			"internal/plugins/source/source.go": "package source\n\nimport \"example.test/app/internal/plugins/instances\"\n\nvar Kind = instances.NewKind[any](\"source\")\n",
 		})
-		if got := packageBySuffix(t, tree, "p").Spec.ID; got != "source/files" {
-			t.Errorf("id = %q, want source/files", got)
+		spec := packageBySuffix(t, tree, "p").Spec
+		if spec.ID != "source/files" || !spec.Factory {
+			t.Errorf("spec = %+v, want id source/files with Factory=true", spec)
+		}
+	})
+	t.Run("literal id is not a factory", func(t *testing.T) {
+		tree := readFixture(t, map[string]string{
+			"internal/plugins/p/plugin.go": "package p\n\nimport \"example.test/app/internal/loader\"\n\nvar Spec = loader.Spec{ID: \"p\", Summary: \"p\"}\n",
+		})
+		spec := packageBySuffix(t, tree, "p").Spec
+		if spec.ID != "p" || spec.Factory {
+			t.Errorf("spec = %+v, want id p with Factory=false", spec)
 		}
 	})
 }
@@ -647,5 +668,24 @@ func TestPackagePredicates(t *testing.T) {
 	}
 	if !isInstances("example.test/app/internal/plugins/instances") || isInstances("example.test/app/internal/instances") {
 		t.Error("isInstances disagrees")
+	}
+}
+
+// TestIsHostDir proves the shared host-split predicate matches only host
+// packages and their subpackages.
+func TestIsHostDir(t *testing.T) {
+	tests := []struct {
+		dir  string
+		want bool
+	}{
+		{"internal/plugins/cli", true},
+		{"internal/plugins/cli/sub", true},
+		{"internal/plugins/clix", false},
+		{"internal/plugins/thing", false},
+	}
+	for _, test := range tests {
+		if got := IsHostDir(test.dir); got != test.want {
+			t.Errorf("IsHostDir(%q) = %v, want %v", test.dir, got, test.want)
+		}
 	}
 }

@@ -32,7 +32,7 @@ run:
   storage_parallelism: 4
   unclassified_error: transient
   notifier_failure_is_fatal: false
-  retry: {attempts: 4, initial_delay: 5s, max_delay: 40s, jitter: 0.2}
+  retry: {attempts: 4, initial_delay: 5s, max_delay: 40s, max_retry_after: 2m, jitter: 0.2}
   # A running dump reports its bytes so far this often; 0 reports none.
   progress_interval: 15s
   # How long a scheduled run waits for the writer lease a live run holds before
@@ -69,7 +69,7 @@ stage:
 
 restore:
   unclassified_error: transient
-  retry: {attempts: 4, initial_delay: 5s, max_delay: 40s, jitter: 0.2}
+  retry: {attempts: 4, initial_delay: 5s, max_delay: 40s, max_retry_after: 2m, jitter: 0.2}
 
 # ── Instance envelopes: fields every instance of a kind carries ─────────
 instance:
@@ -175,6 +175,7 @@ plugins:
       # belongs to the deployment, not to the service.
       body_format: yaml
       timeout: 10s
+      ca_file: ""
       success_status: [200, 201, 202, 204]
       max_response_bytes: 512
 
