@@ -8,8 +8,6 @@
   ],
   "ignorePaths": ["**/testdata/**"],
   "helm-values": {"enabled": false},
-  "argocd": {"managerFilePatterns": ["/^examples/argocd/.*\\.ya?ml$/"]},
-  "flux": {"managerFilePatterns": ["/^examples/flux/.*\\.ya?ml$/"]},
   "schedule": ["before 6am on monday"],
   "timezone": "UTC",
   "postUpdateOptions": ["gomodTidy"],
@@ -83,6 +81,7 @@
       "datasourceTemplate": "docker"
     },
     {
+      "customType": "regex",
       "managerFilePatterns": [".commitlint.yaml"],
       "matchStrings": [
         "min-version: (?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)"
@@ -175,11 +174,6 @@
     {
       "matchPackageNames": ["moby/buildkit"],
       "allowedVersions": "/^v[0-9]+\\.[0-9]+\\.[0-9]+$/"
-    },
-    {
-      "matchManagers": ["argocd", "flux"],
-      "groupName": "gitops examples",
-      "pinDigests": false
     },
     {
       "matchPackageNames": ["prom/prometheus"],
