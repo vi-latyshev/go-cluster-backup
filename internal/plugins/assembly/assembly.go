@@ -552,6 +552,7 @@ func (e *Assembly) buildProtection() {
 	}
 	e.lease = protection.NewLease(protection.LeaseOptions{
 		Catalog: e.catalog, Wait: wait, Poll: poll, HardBound: hardBound, FinishAllowance: finish,
+		Retry:              e.retry,
 		HolderNamespaceEnv: holderNamespace, HolderPodEnv: holderPod, HolderUIDEnv: holderUID, Log: e.log,
 	})
 	destinations := make([]guard.Destination, 0, len(e.storages))
@@ -664,14 +665,14 @@ func (e *Assembly) pipelineSeals(ctx context.Context, procs []processor.Processo
 	return false, nil
 }
 
-// checkSource runs one discovered source's Check under the run's retry policy;
-// a plugin without a Check has nothing to fail.
+// checkSource runs one discovered source's Check under the preflight retry
+// policy; a plugin without a Check has nothing to fail.
 func (e *Assembly) checkSource(ctx context.Context, s source.Source, name string) error {
 	checker, ok := s.(instances.Checker)
 	if !ok {
 		return nil
 	}
-	_, err := execution.Attempt(ctx, e.retry, "check source "+name, func(ctx context.Context, _ int) (struct{}, error) {
+	_, err := execution.Attempt(ctx, e.checkPolicy(), "check source "+name, func(ctx context.Context, _ int) (struct{}, error) {
 		return struct{}{}, execution.SafeCall(func() error { return checker.Check(ctx) })
 	})
 	return err

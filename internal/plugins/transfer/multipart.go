@@ -431,6 +431,7 @@ func (t *Transfer) finish(ctx context.Context, h guard.Handle, u guard.Uploader,
 			a, verr := t.verify(ctx, h, key, label, size)
 			attempts += a
 			if verr == nil {
+				t.forget(session)
 				return attempts, nil
 			}
 		}

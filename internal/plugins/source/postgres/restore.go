@@ -154,9 +154,7 @@ func (s *Source) Probe(ctx context.Context, src io.Reader) (source.ProbeReport, 
 // createDatabase makes the side-by-side target. A target that already exists is
 // a refusal, never a second restore over whatever is inside it.
 func (s *Source) createDatabase(ctx context.Context, suite pgclient.Suite, pass, target string) error {
-	cmd := s.conn.Command(ctx, suite, "psql", pass, pgclient.DBNameArg(s.cfg.Database), "-At",
-		"-c", "CREATE DATABASE "+quoteIdent(target))
-	_, err := s.conn.Output(ctx, cmd)
+	_, err := s.conn.Query(ctx, suite, pass, s.cfg.Database, "CREATE DATABASE "+quoteIdent(target))
 	return err
 }
 

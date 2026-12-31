@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,8 +24,8 @@ import (
 // program. Every program answers --version with the major the versions map
 // names for it (the "*" key is the default), psql answers the read-only
 // server-version query with server, and every invocation records its path,
-// argv, PGPASSWORD and PGCONNECT_TIMEOUT under STUB_LOG. The scripts use shell
-// builtins only, so they run with PATH naming no suite at all.
+// argv, PGPASSWORD, PGCONNECT_TIMEOUT and (when set) PGOPTIONS under STUB_LOG.
+// The scripts use shell builtins only, so they run with PATH naming no suite at all.
 func stubSuite(t *testing.T, dir string, versions map[string]int, server string) {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -40,6 +41,7 @@ func stubSuite(t *testing.T, dir string, versions map[string]int, server string)
 			`printf '%s\n' "$@" > "$STUB_LOG/argv.` + name + `"` + "\n" +
 			`printf '%s' "$PGPASSWORD" > "$STUB_LOG/pass.` + name + `"` + "\n" +
 			`printf '%s' "$PGCONNECT_TIMEOUT" > "$STUB_LOG/timeout.` + name + `"` + "\n" +
+			`if [ "${PGOPTIONS+x}" = x ]; then printf '%s' "$PGOPTIONS" > "$STUB_LOG/pgoptions.` + name + `"; fi` + "\n" +
 			"for a in \"$@\"; do\n" +
 			"  if [ \"$a\" = \"--version\" ]; then printf '" + name + " (PostgreSQL) " + strconv.Itoa(major) + ".0\\n'; exit 0; fi\n" +
 			"done\n" +
@@ -101,15 +103,20 @@ func TestNewValidatesTheSharedConfig(t *testing.T) {
 		}
 	}
 	for name, mutate := range map[string]func(*pgclient.ConnConfig){
-		"address without a port":  func(c *pgclient.ConnConfig) { c.Address = "no-port" },
-		"address with a bad port": func(c *pgclient.ConnConfig) { c.Address = "h:notanumber" },
-		"empty username":          func(c *pgclient.ConnConfig) { c.Username = "" },
-		"empty password file":     func(c *pgclient.ConnConfig) { c.Password.File = "" },
-		"no client dirs":          func(c *pgclient.ConnConfig) { c.ClientDirs = nil },
-		"an empty client dir":     func(c *pgclient.ConnConfig) { c.ClientDirs = []string{""} },
-		"a relative client dir":   func(c *pgclient.ConnConfig) { c.ClientDirs = []string{"postgresql18"} },
-		"zero connect attempts":   func(c *pgclient.ConnConfig) { c.ConnectAttempts = 0 },
-		"zero connect interval":   func(c *pgclient.ConnConfig) { c.ConnectInterval = 0 },
+		"address without a port":     func(c *pgclient.ConnConfig) { c.Address = "no-port" },
+		"address with a bad port":    func(c *pgclient.ConnConfig) { c.Address = "h:notanumber" },
+		"empty username":             func(c *pgclient.ConnConfig) { c.Username = "" },
+		"empty password file":        func(c *pgclient.ConnConfig) { c.Password.File = "" },
+		"no client dirs":             func(c *pgclient.ConnConfig) { c.ClientDirs = nil },
+		"an empty client dir":        func(c *pgclient.ConnConfig) { c.ClientDirs = []string{""} },
+		"a relative client dir":      func(c *pgclient.ConnConfig) { c.ClientDirs = []string{"postgresql18"} },
+		"zero connect attempts":      func(c *pgclient.ConnConfig) { c.ConnectAttempts = 0 },
+		"zero connect interval":      func(c *pgclient.ConnConfig) { c.ConnectInterval = 0 },
+		"negative lock wait timeout": func(c *pgclient.ConnConfig) { c.LockWaitTimeout = model.Duration(-time.Second) },
+		"lock wait timeout over int32 ms": func(c *pgclient.ConnConfig) {
+			c.LockWaitTimeout = model.Duration(math.MaxInt32*time.Millisecond + time.Nanosecond)
+		},
+		"lock wait timeout max int64": func(c *pgclient.ConnConfig) { c.LockWaitTimeout = model.Duration(math.MaxInt64) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := base()
@@ -119,8 +126,40 @@ func TestNewValidatesTheSharedConfig(t *testing.T) {
 			}
 		})
 	}
-	if _, err := pgclient.New(base()); err != nil {
+	valid, err := pgclient.New(base())
+	if err != nil {
 		t.Fatalf("the valid config was refused: %v", err)
+	}
+	if got := valid.LockWaitTimeoutMS(); got != 0 {
+		t.Fatalf("LockWaitTimeoutMS(0s) = %d, want 0", got)
+	}
+	if got := valid.LockWaitTimeoutArgs(); got != nil {
+		t.Fatalf("LockWaitTimeoutArgs(0s) = %q, want nil", got)
+	}
+	for _, tc := range []struct {
+		name     string
+		d        time.Duration
+		wantMS   int64
+		wantArgs string
+	}{
+		{"sub-millisecond", 500 * time.Microsecond, 1, "--lock-wait-timeout=1"},
+		{"one minute", time.Minute, 60000, "--lock-wait-timeout=60000"},
+		{"max int32 ms", math.MaxInt32 * time.Millisecond, math.MaxInt32, "--lock-wait-timeout=2147483647"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			cfg.LockWaitTimeout = model.Duration(tc.d)
+			conn, err := pgclient.New(cfg)
+			if err != nil {
+				t.Fatalf("New(%s): %v", tc.d, err)
+			}
+			if got := conn.LockWaitTimeoutMS(); got != tc.wantMS {
+				t.Fatalf("LockWaitTimeoutMS = %d, want %d", got, tc.wantMS)
+			}
+			if got := strings.Join(conn.LockWaitTimeoutArgs(), " "); got != tc.wantArgs {
+				t.Fatalf("LockWaitTimeoutArgs = %q, want %q", got, tc.wantArgs)
+			}
+		})
 	}
 }
 
@@ -869,6 +908,162 @@ func TestStreamStopsOnAWriteFailure(t *testing.T) {
 	}
 }
 
+// TestQueryAndServerMajorPGOPTIONS: Query and ServerMajor pass lock_timeout and
+// statement_timeout in PGOPTIONS when lock_wait_timeout is set, and omit
+// PGOPTIONS when it is zero.
+func TestQueryAndServerMajorPGOPTIONS(t *testing.T) {
+	const want = "-c lock_timeout=60000 -c statement_timeout=60000"
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		want    string
+	}{
+		{"enabled", time.Minute, want},
+		{"disabled", 0, ""},
+	} {
+		t.Run("Query/"+tc.name, func(t *testing.T) {
+			t.Setenv("STUB_LOG", t.TempDir())
+			t.Setenv("PATH", t.TempDir())
+			t.Setenv("PGOPTIONS", "")
+			if err := os.Unsetenv("PGOPTIONS"); err != nil {
+				t.Fatal(err)
+			}
+			dir := suiteDir(t, 18)
+			conn, err := pgclient.New(pgclient.ConnConfig{
+				Address:         "db.example:5432",
+				Username:        "app",
+				Password:        configuration.Secret{File: passwordFile(t)},
+				ClientDirs:      []string{dir},
+				ConnectAttempts: 1,
+				ConnectInterval: model.Duration(time.Second),
+				LockWaitTimeout: model.Duration(tc.timeout),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pass, err := conn.ReadPassword()
+			if err != nil {
+				t.Fatal(err)
+			}
+			suite, err := conn.Newest(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Query(context.Background(), suite, pass, "app", "select 1"); err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			assertPGOptions(t, "psql", tc.want)
+		})
+		t.Run("ServerMajor/"+tc.name, func(t *testing.T) {
+			t.Setenv("STUB_LOG", t.TempDir())
+			t.Setenv("PATH", t.TempDir())
+			t.Setenv("PGOPTIONS", "")
+			if err := os.Unsetenv("PGOPTIONS"); err != nil {
+				t.Fatal(err)
+			}
+			dir := suiteDir(t, 18)
+			conn, err := pgclient.New(pgclient.ConnConfig{
+				Address:         "db.example:5432",
+				Username:        "app",
+				Password:        configuration.Secret{File: passwordFile(t)},
+				ClientDirs:      []string{dir},
+				ConnectAttempts: 1,
+				ConnectInterval: model.Duration(time.Second),
+				LockWaitTimeout: model.Duration(tc.timeout),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pass, err := conn.ReadPassword()
+			if err != nil {
+				t.Fatal(err)
+			}
+			major, err := conn.ServerMajor(context.Background(), pass, "app")
+			if err != nil {
+				t.Fatalf("ServerMajor: %v", err)
+			}
+			if major != 18 {
+				t.Fatalf("server major = %d, want 18", major)
+			}
+			assertPGOptions(t, "psql", tc.want)
+		})
+	}
+	t.Run("Query/preserves existing PGOPTIONS", func(t *testing.T) {
+		t.Setenv("STUB_LOG", t.TempDir())
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("PGOPTIONS", "-c search_path=public")
+		dir := suiteDir(t, 18)
+		conn, err := pgclient.New(pgclient.ConnConfig{
+			Address:         "db.example:5432",
+			Username:        "app",
+			Password:        configuration.Secret{File: passwordFile(t)},
+			ClientDirs:      []string{dir},
+			ConnectAttempts: 1,
+			ConnectInterval: model.Duration(time.Second),
+			LockWaitTimeout: model.Duration(time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pass, err := conn.ReadPassword()
+		if err != nil {
+			t.Fatal(err)
+		}
+		suite, err := conn.Newest(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Query(context.Background(), suite, pass, "app", "select 1"); err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		assertPGOptions(t, "psql", "-c search_path=public "+want)
+	})
+}
+
+func TestAppendPGOptions(t *testing.T) {
+	const extra = "-c lock_timeout=60000 -c statement_timeout=60000"
+	for _, tc := range []struct {
+		name string
+		env  []string
+		want string
+	}{
+		{"unset", []string{"FOO=bar"}, extra},
+		{"empty", []string{"PGOPTIONS="}, extra},
+		{"whitespace", []string{"PGOPTIONS=   "}, extra},
+		{"existing", []string{"PGOPTIONS=-c search_path=public"}, "-c search_path=public " + extra},
+		{"multiple takes last", []string{"PGOPTIONS=-c a=1", "PGOPTIONS= -c b=2 "}, "-c b=2 " + extra},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := pgclient.AppendPGOptions(tc.env, extra)
+			var count int
+			var got string
+			for _, e := range out {
+				if v, ok := strings.CutPrefix(e, "PGOPTIONS="); ok {
+					count++
+					got = v
+				}
+			}
+			if count != 1 || got != tc.want {
+				t.Fatalf("PGOPTIONS count=%d value=%q, want 1 and %q", count, got, tc.want)
+			}
+		})
+	}
+}
+
+func assertPGOptions(t *testing.T, name, want string) {
+	t.Helper()
+	path := filepath.Join(os.Getenv("STUB_LOG"), "pgoptions."+name)
+	if want == "" {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected PGOPTIONS to be omitted, stat(%s) = %v", path, err)
+		}
+		return
+	}
+	if got := readFile(t, "pgoptions."+name); got != want {
+		t.Fatalf("PGOPTIONS = %q, want %q", got, want)
+	}
+}
+
 // TestStreamClassifiesTheExit: the two PostgreSQL patterns decide the class of
 // a failed command, and text matching neither stays unclassified.
 func TestStreamClassifiesTheExit(t *testing.T) {
@@ -880,6 +1075,8 @@ func TestStreamClassifiesTheExit(t *testing.T) {
 	}{
 		{"a refused credential", "printf 'FATAL: password authentication failed\\n' >&2; exit 1", pluginerrors.ClassPermanent},
 		{"a refused connection", "printf 'connection refused\\n' >&2; exit 1", pluginerrors.ClassTransient},
+		{"a lock timeout", "printf 'ERROR: canceling statement due to lock timeout\\n' >&2; exit 1", pluginerrors.ClassTransient},
+		{"a statement timeout", "printf 'ERROR: canceling statement due to statement timeout\\n' >&2; exit 1", pluginerrors.ClassTransient},
 		{"anything else", "printf 'unexpected\\n' >&2; exit 1", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1069,6 +1266,117 @@ func TestRunReportsACancelledContext(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return after cancellation")
+	}
+}
+
+// TestCommandRunCancellationSendsSIGINT: Command installs SIGINT as the
+// cancellation signal so PostgreSQL clients can cancel gracefully.
+func TestCommandRunCancellationSendsSIGINT(t *testing.T) {
+	logDir := t.TempDir()
+	t.Setenv("STUB_LOG", logDir)
+	t.Setenv("PATH", t.TempDir())
+	dir := suiteDir(t, 18)
+	script := "#!/bin/sh\n" +
+		"for a in \"$@\"; do\n" +
+		"  if [ \"$a\" = \"--version\" ]; then printf 'pg_dump (PostgreSQL) 18.0\\n'; exit 0; fi\n" +
+		"done\n" +
+		`trap ': > "$STUB_LOG/got-int"; exit 0' INT` + "\n" +
+		`: > "$STUB_LOG/ready"` + "\n" +
+		`while [ ! -e "$STUB_LOG/got-int" ]; do /bin/sleep 0.01; done` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "pg_dump"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	conn := newConn(t, dir)
+	pass, err := conn.ReadPassword()
+	if err != nil {
+		t.Fatal(err)
+	}
+	suite, err := conn.Newest(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := conn.Command(ctx, suite, "pg_dump", pass)
+	done := make(chan error, 1)
+	go func() { _, err := conn.Run(ctx, cmd, nil); done <- err }()
+	waitStarted(t, filepath.Join(logDir, "ready"))
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancellation")
+	}
+	if _, err := os.Stat(filepath.Join(logDir, "got-int")); err != nil {
+		t.Fatalf("command did not receive SIGINT: %v", err)
+	}
+}
+
+type signalWriter struct{ ch chan struct{} }
+
+func (w signalWriter) Write(p []byte) (int, error) {
+	select {
+	case w.ch <- struct{}{}:
+	default:
+	}
+	return len(p), nil
+}
+
+// TestStreamCancellationDeliversSingleSIGINT: cancelling a Command-built
+// process under Stream sends SIGINT once via cmd.Cancel, not a second time.
+func TestStreamCancellationDeliversSingleSIGINT(t *testing.T) {
+	logDir := t.TempDir()
+	t.Setenv("STUB_LOG", logDir)
+	t.Setenv("PATH", t.TempDir())
+	dir := suiteDir(t, 18)
+	script := "#!/bin/sh\n" +
+		"for a in \"$@\"; do\n" +
+		"  if [ \"$a\" = \"--version\" ]; then printf 'pg_dump (PostgreSQL) 18.0\\n'; exit 0; fi\n" +
+		"done\n" +
+		"count=0\n" +
+		`trap 'count=$((count + 1)); printf "%s" "$count" > "$STUB_LOG/int-count"; : > "$STUB_LOG/got-int"; printf x' INT` + "\n" +
+		`: > "$STUB_LOG/ready"` + "\n" +
+		`while [ ! -e "$STUB_LOG/finish" ]; do /bin/sleep 0.01; done` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "pg_dump"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	conn := newConn(t, dir)
+	pass, err := conn.ReadPassword()
+	if err != nil {
+		t.Fatal(err)
+	}
+	suite, err := conn.Newest(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := conn.Command(ctx, suite, "pg_dump", pass)
+	wrote := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() { _, err := conn.Stream(ctx, cmd, signalWriter{ch: wrote}); done <- err }()
+	waitStarted(t, filepath.Join(logDir, "ready"))
+	cancel()
+	waitStarted(t, filepath.Join(logDir, "got-int"))
+	select {
+	case <-wrote:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stream did not copy stdout byte after SIGINT")
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "finish"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Stream = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stream did not return after cancellation")
+	}
+	if got := readFile(t, "int-count"); got != "1" {
+		t.Fatalf("SIGINT count = %q, want 1", got)
 	}
 }
 

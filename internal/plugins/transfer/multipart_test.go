@@ -603,6 +603,24 @@ func TestUploadCommitWithLostAnswerIsVerified(t *testing.T) {
 	}
 }
 
+// TestUploadCommitWithLostAnswerForgetsOwn: a lost-response commit verified by
+// Stat is already committed, so a later AbortOwn must not abort it.
+func TestUploadCommitWithLostAnswerForgetsOwn(t *testing.T) {
+	parts := newFakeMultipart(4)
+	parts.completeLost = true
+	h := handle(t, destination(t, "a_parts", parts))
+	tr := newTransfer(Options{})
+	if _, err := upload(t, tr, h, newSpool(t), []byte("0123456789")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.AbortOwn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, aborts, _, _ := parts.stats(); aborts != 0 {
+		t.Fatalf("aborts = %d, want 0 after lost-response commit was verified", aborts)
+	}
+}
+
 // TestUploadCommitGoneWithoutObjectFails: the same not_found answer with nothing
 // committed is a failure — the rescue path is a proof, never a benefit of the
 // doubt.

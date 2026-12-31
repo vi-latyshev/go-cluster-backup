@@ -860,6 +860,32 @@ func TestStageRetriesATransientDumpFailure(t *testing.T) {
 	}
 }
 
+// TestStageRetriesWithRestorePolicy: a stage config with restore and no run
+// section retries a transient dump failure using the restore retry policy.
+func TestStageRetriesWithRestorePolicy(t *testing.T) {
+	w := assembly.NewWorld(t)
+	dir := t.TempDir()
+	cfg := withRestore(t, map[string]any{
+		"layout": assembly.ConfigLayout(),
+		"stage": map[string]any{"dir": dir, "degraded_exit_code": 3, "failed_exit_code": 7,
+			"sources": map[string]any{"vpn": assembly.SourceInstance("fake", "vpn", "wireguard", []string{}, "required", "plain")}},
+		"processors": map[string]any{},
+		"storages":   map[string]any{"primary": assembly.StorageInstance("fake", "keep_last")},
+	}, "primary")
+	e := w.NewAssembly(t, cfg)
+	w.Sources["vpn"].DumpOnce = pluginerrors.Transient(errors.New("signal: killed"))
+	rep, err := e.Stage(context.Background(), assembly.StageRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Outcome != model.OutcomeDelivered {
+		t.Fatalf("stage report %+v: one transient failure cost the snapshot", rep)
+	}
+	if got := w.Sources["vpn"].DumpCount(); got != 2 {
+		t.Fatalf("dump count = %d, want 2", got)
+	}
+}
+
 func registerStageProcessorRequiring(t *testing.T, w *assembly.World, typ, bin string) {
 	t.Helper()
 	err := instances.Register(w.Registry, processor.Kind, instances.FactorySpec[map[string]jsontext.Value, processor.Processor]{

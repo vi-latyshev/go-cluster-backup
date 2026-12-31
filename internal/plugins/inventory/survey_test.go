@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -513,5 +514,83 @@ func TestSurveyRecoversAPluginPanic(t *testing.T) {
 	sur = opts.SurveyStorage(context.Background(), "runs/", testStorage("primary", f, 1))
 	if r := sur.Runs["r1"]; !strings.Contains(r.ManifestProblem, "plugin panic: get boom") {
 		t.Fatalf("get panic = %+v, want a classified manifest problem", r)
+	}
+}
+
+// TestSurveyCancelsDuringPass2: canceling ctx during Pass 2 stops dispatching
+// remaining manifest reads, fails the survey with no partial runs, and emits
+// storage.survey.failed without a storage.survey line.
+func TestSurveyCancelsDuringPass2(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		f := storagetest.NewFake()
+		now := time.Now().UTC()
+		for i := range 3 {
+			putRun(t, f, "primary", fmt.Sprintf("202610%02dT040000Z", i+1), now.Add(-time.Duration(3-i)*time.Hour), true)
+		}
+		var gets atomic.Int64
+		f.Fault = func(op storagetest.Op, _ string, _ int) error {
+			if op == storagetest.OpGet {
+				gets.Add(1)
+				cancel()
+				return context.Canceled
+			}
+			return nil
+		}
+
+		var buf bytes.Buffer
+		logger := slog.New(human.NewHandler(&buf, slog.LevelInfo))
+		sur := testOptions(t).SurveyStorage(ctx, "runs/", testStorageWithLog("primary", f, logger))
+		if sur.OK {
+			t.Fatal("survey succeeded after ctx cancellation during Pass 2")
+		}
+		if !errors.Is(sur.Err, context.Canceled) {
+			t.Fatalf("survey err = %v, want context.Canceled", sur.Err)
+		}
+		if got := gets.Load(); got != 1 {
+			t.Fatalf("survey dispatched %d OpGet calls after cancellation, want 1", got)
+		}
+		if len(sur.Runs) != 0 {
+			t.Fatalf("survey kept %d runs after cancellation, want 0", len(sur.Runs))
+		}
+		if got := surveyLogLines(buf.String()); len(got) != 0 {
+			t.Fatalf("log carries %d storage.survey lines, want 0:\n%s", len(got), buf.String())
+		}
+		if !strings.Contains(buf.String(), "context canceled") {
+			t.Fatalf("storage.survey.failed line is missing:\n%s", buf.String())
+		}
+	})
+}
+
+// TestSurveyCancelsBeforePass2: canceling ctx before Pass 2 begins dispatches
+// no manifest reads and fails the survey with no partial runs.
+func TestSurveyCancelsBeforePass2(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	f := storagetest.NewFake()
+	putRun(t, f, "primary", "20261001T040000Z", time.Now().UTC(), true)
+	var gets atomic.Int64
+	f.Fault = func(op storagetest.Op, _ string, _ int) error {
+		switch op {
+		case storagetest.OpList:
+			cancel()
+		case storagetest.OpGet:
+			gets.Add(1)
+		}
+		return nil
+	}
+
+	sur := testOptions(t).SurveyStorage(ctx, "runs/", testStorage("primary", f, 1))
+	if sur.OK || !errors.Is(sur.Err, context.Canceled) {
+		t.Fatalf("survey = ok=%v err=%v, want context.Canceled", sur.OK, sur.Err)
+	}
+	if got := gets.Load(); got != 0 {
+		t.Fatalf("survey dispatched %d OpGet calls after cancellation, want 0", got)
+	}
+	if len(sur.Runs) != 0 {
+		t.Fatalf("survey kept %d runs after cancellation, want 0", len(sur.Runs))
 	}
 }

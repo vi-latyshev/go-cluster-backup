@@ -154,20 +154,27 @@ func (inv Inventory) SurveyStorage(ctx context.Context, prefix string, s Storage
 	}
 	// Pass 2: the manifest reads, at most call_parallelism in flight. A job
 	// writes only its own outcome, so no event and no shared field is touched
-	// here; every listed manifest is read even when the budget has already
-	// expired — a read that cannot run is a problem, never the verdict that the
-	// run has no manifest.
+	// here; if the context is canceled during reading, dispatch stops and the
+	// survey fails with no partial runs.
 	readingStart := time.Now()
 	slots := make(chan struct{}, s.CallParallelism)
 	var wg sync.WaitGroup
+dispatch:
 	for i := range jobs {
+		if ctx.Err() != nil {
+			break
+		}
 		if jobs[i].key == "" {
 			continue
 		}
 		// The slot is taken before the goroutine exists, so a survey of a
 		// thousand runs still holds at most call_parallelism readers, not a
 		// thousand waiting goroutines.
-		slots <- struct{}{}
+		select {
+		case <-ctx.Done():
+			break dispatch
+		case slots <- struct{}{}:
+		}
 		wg.Add(1)
 		go func(j *manifestJob) {
 			defer wg.Done()
@@ -176,6 +183,12 @@ func (inv Inventory) SurveyStorage(ctx context.Context, prefix string, s Storage
 		}(&jobs[i])
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		res.Err = err
+		res.Runs = map[string]Run{}
+		event(s, human.Failure("storage.survey.failed", human.Text("reason", err.Error())))
+		return res
+	}
 	reading := time.Since(readingStart)
 	// Pass 3: the outcomes, their events and the deletion inputs, in run order.
 	for i := range jobs {

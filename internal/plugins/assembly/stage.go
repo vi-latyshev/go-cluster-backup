@@ -38,7 +38,7 @@ func (e *Assembly) Stage(ctx context.Context, req StageRequest) (model.RunReport
 		Sources:          e.projectedStageSources(),
 		Checks:           func() map[stage.Check]error { return projectedChecks(e.scopedChecks(ctx, retry, scopeStage)) },
 		Retry:            retry,
-		Pipeline:         pipeline.New(pipeline.Options{Policy: e.retry, Log: e.log}),
+		Pipeline:         pipeline.New(pipeline.Options{Policy: retry, Log: e.log}),
 		Log:              e.log,
 	}
 	return stage.Run(ctx, opts)

@@ -124,9 +124,11 @@ func (s *state) warnNodeUnreadable(err error) {
 // proofError keeps the class of the API's own node-read failure: a 403 stays
 // permanent, a 404 stays not-found, and a timeout, 409/429/5xx or transport
 // failure stays transient — planning's retry pass then reads the node again, so
-// an API blip costs a pass, not the night. Only a cause with no class of its own
-// (a name mismatch, a cancelled context) is marked permanent: a retry would ask
-// the same question. The remedy text belongs to the permanent answer alone.
+// an API blip costs a pass, not the night. Unclassified context.Canceled and
+// context.DeadlineExceeded stay unclassified without the RBAC remedy. Only any
+// other cause with no class of its own (a name mismatch) is marked permanent: a
+// retry would ask the same question. The remedy text belongs to the permanent
+// answer alone.
 func proofError(err error, msg, remedy string) error {
 	switch class, _ := pluginerrors.ClassOf(err); class {
 	case pluginerrors.ClassPermanent:
@@ -134,6 +136,9 @@ func proofError(err error, msg, remedy string) error {
 	case pluginerrors.ClassTransient:
 		return fmt.Errorf("%s: %w; the API did not answer, and the discovery is read again", msg, err)
 	case "":
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("%s: %w", msg, err)
+		}
 		return pluginerrors.Permanent(fmt.Errorf("%s: %w; %s", msg, err, remedy))
 	default:
 		return fmt.Errorf("%s: %w", msg, err)

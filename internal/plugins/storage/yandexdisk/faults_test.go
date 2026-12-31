@@ -12,8 +12,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -479,6 +481,123 @@ func TestGetFailedHrefIsClassified(t *testing.T) {
 	}
 }
 
+// TestGetStalledHeadersTimesOut proves request_timeout bounds waiting for
+// download response headers and classifies the timeout as transient.
+func TestGetStalledHeadersTimesOut(t *testing.T) {
+	s, f := newStorage(t, func(raw map[string]any) {
+		raw["request_timeout"] = "100ms"
+	})
+	f.putObject("app:/cluster-backup/a.bin", []byte("x"))
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+	f.hrefOverride = srv.URL
+	err := s.Get(context.Background(), "a.bin", io.Discard)
+	if err == nil || classOf(err) != pluginerrors.ClassTransient {
+		t.Fatalf("stalled response headers: got %v, want transient", err)
+	}
+	if !strings.Contains(err.Error(), "request_timeout") {
+		t.Errorf("err %q does not name request_timeout", err.Error())
+	}
+}
+
+// TestGetBodyStreamsPastRequestTimeout proves request_timeout covers only the
+// response headers: once headers arrive, a body that finishes after
+// request_timeout still succeeds under the caller's context.
+func TestGetBodyStreamsPastRequestTimeout(t *testing.T) {
+	const reqTimeout = 50 * time.Millisecond
+	s, f := newStorage(t, func(raw map[string]any) {
+		raw["request_timeout"] = reqTimeout.String()
+	})
+	body := []byte("streamed-past-request-timeout")
+	f.putObject("app:/cluster-backup/stream.bin", body)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body[:1])
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-release:
+			_, _ = w.Write(body[1:])
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+	f.hrefOverride = srv.URL
+	dst := &signalWriter{done: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- s.Get(context.Background(), "stream.bin", dst) }()
+	select {
+	case <-dst.done:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("the download never delivered its first byte")
+	}
+	timer := time.NewTimer(2 * reqTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		close(release)
+		t.Fatalf("Get returned before the body finished: %v", err)
+	case <-timer.C:
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("streaming past request_timeout failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Get did not finish after releasing the rest of the body")
+	}
+	if !bytes.Equal(dst.buf.Bytes(), body) {
+		t.Errorf("got body %q, want %q", dst.buf.Bytes(), body)
+	}
+}
+
+// TestGetCancelBeforeHeadersReturnsContextCanceled proves caller cancellation
+// while waiting for download response headers returns context.Canceled
+// (unclassified), never ClassTransient.
+func TestGetCancelBeforeHeadersReturnsContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, f := newStorage(t, func(raw map[string]any) {
+		raw["request_timeout"] = "1h"
+	})
+	f.putObject("app:/cluster-backup/a.bin", []byte("x"))
+	entered := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(entered) })
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+	f.hrefOverride = srv.URL
+	done := make(chan error, 1)
+	go func() { done <- s.Get(ctx, "a.bin", io.Discard) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("download request never reached the server")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err %v, want context.Canceled", err)
+		}
+		if class := classOf(err); class != "" {
+			t.Errorf("class %q, want unclassified for caller cancellation", class)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Get did not return after its context was cancelled")
+	}
+}
+
 // TestGetCancelMidBodyReturnsPromptly cancels while the object's body is
 // already flowing.
 func TestGetCancelMidBodyReturnsPromptly(t *testing.T) {
@@ -518,11 +637,13 @@ func TestGetCancelMidBodyReturnsPromptly(t *testing.T) {
 type signalWriter struct {
 	once sync.Once
 	done chan struct{}
+	buf  bytes.Buffer
 }
 
 func (w *signalWriter) Write(p []byte) (int, error) {
+	n, err := w.buf.Write(p)
 	w.once.Do(func() { close(w.done) })
-	return len(p), nil
+	return n, err
 }
 
 func TestDownloadHrefTransportFailureIsTransient(t *testing.T) {

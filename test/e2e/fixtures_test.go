@@ -26,7 +26,7 @@ const (
 	pinPostgres   = "postgres:18.7-alpine3.25@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
 	pinRedis      = "redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2"
 	pinSeaweedFS  = "chrislusf/seaweedfs:4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef"
-	pinEchoServer = "mendhak/http-https-echo:44@sha256:9abf3b5a73470a0d2edc3388d0122e88072af754d000ae7edfb04c5012fb6e7b"
+	pinEchoServer = "mendhak/http-https-echo:45@sha256:89b0593d6fb34a376a1ae5145835f09e9d1d21709e48fab269ab90dfda3084af"
 
 	// The two PostgreSQL majors the bounded client-compatibility scenario runs:
 	// the oldest and newest majors the image ships clients for. The main suite

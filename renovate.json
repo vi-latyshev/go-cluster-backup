@@ -12,6 +12,10 @@
   "timezone": "UTC",
   "postUpdateOptions": ["gomodTidy"],
   "semanticCommitScope": "deps",
+  "vulnerabilityAlerts": {
+    "commitMessageTopic": "vulnerable dependencies",
+    "commitMessageExtra": ""
+  },
   "customManagers": [
     {
       "customType": "regex",

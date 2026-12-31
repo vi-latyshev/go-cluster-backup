@@ -202,6 +202,8 @@ plugins:
       compression: none # none: the pipeline's processor compresses; a pg_dump compression instead of a pipeline processor is a deployment choice (docs)
       connect_attempts: 6
       connect_interval: 5s
+      # Maximum wait for table locks and control-plane queries; 0s disables.
+      lock_wait_timeout: 1m
       exclude_databases: []
       # The image's exact-major suites, newest first. A directory that does not
       # exist is skipped and PATH is the last candidate; every operational call
@@ -211,6 +213,8 @@ plugins:
     source/postgres_globals:
       connect_attempts: 6
       connect_interval: 5s
+      # Maximum wait for locks and control-plane queries; 0s disables.
+      lock_wait_timeout: 1m
       client_dirs: [/usr/libexec/postgresql19, /usr/libexec/postgresql18, /usr/libexec/postgresql17]
 
     source/redis:

@@ -718,7 +718,22 @@ func (e *Workflow) runOperation(ctx context.Context, req RunRequest) (model.RunR
 				human.Text("reason", "the record stays uncertain, the run's outcome stands: "+err.Error())))
 		}
 	}
+	if outer.Err() == nil && len(transfers) > 0 {
+		e.abortRemainingOwn(outer)
+	}
 	return rep, nil
+}
+
+func (e *Workflow) abortRemainingOwn(outer context.Context) {
+	budget := e.lifecycle.AbortTotal.Std()
+	if budget <= 0 {
+		budget = e.run.FinishAllowance.Std()
+	}
+	actx, cancel := context.WithTimeout(outer, budget)
+	defer cancel()
+	if err := e.abortOwn(actx); err != nil {
+		e.event(human.Warning("multipart.abort.incomplete", human.Text("reason", err.Error())))
+	}
 }
 
 func (e *Workflow) exitCode(outcome model.Outcome) int {
@@ -1391,6 +1406,10 @@ func (e *Workflow) writeManifests(ctx context.Context, kind model.RunKind, order
 		}
 		return
 	}
+	var attemptTimeout time.Duration
+	if dl, ok := ctx.Deadline(); ok && e.retry.Attempts > 1 {
+		attemptTimeout = time.Until(dl) / 2
+	}
 	var wg sync.WaitGroup
 	for _, sb := range order {
 		st := results[sb.name]
@@ -1416,17 +1435,29 @@ func (e *Workflow) writeManifests(ctx context.Context, kind model.RunKind, order
 			end := st.clock.Begin()
 			_, err := execution.Attempt(ctx, e.retry, "manifest "+sb.name, func(ctx context.Context, _ int) (struct{}, error) {
 				st.addAttempts(1)
-				if _, err := execution.SafeValue(func() (model.ObjectInfo, error) {
-					return handles[sb.name].Put(ctx, storage.PutRequest{Key: key, Size: int64(len(body)), SHA256: sum,
+				pctx := ctx
+				if attemptTimeout > 0 {
+					var cancel context.CancelFunc
+					pctx, cancel = context.WithTimeout(ctx, attemptTimeout)
+					defer cancel()
+				}
+				var err error
+				if _, err = execution.SafeValue(func() (model.ObjectInfo, error) {
+					return handles[sb.name].Put(pctx, storage.PutRequest{Key: key, Size: int64(len(body)), SHA256: sum,
 						Purpose: storage.PurposeMetadata},
 						bytes.NewReader(body))
-				}); err != nil {
-					return struct{}{}, err
+				}); err == nil {
+					// The manifest is verified like an artifact: a Put that returned
+					// ok but left nothing visible is a run nobody can find, and the
+					// floor must not lean on it.
+					err = e.verifyObject(pctx, sb.port, key, "manifest.json", int64(len(body)))
 				}
-				// The manifest is verified like an artifact: a Put that returned
-				// ok but left nothing visible is a run nobody can find, and the
-				// floor must not lean on it.
-				return struct{}{}, e.verifyObject(ctx, sb.port, key, "manifest.json", int64(len(body)))
+				if err != nil && pctx.Err() != nil && ctx.Err() == nil {
+					if class, _ := pluginerrors.ClassOf(err); class != pluginerrors.ClassPermanent && class != pluginerrors.ClassNotFound {
+						return struct{}{}, pluginerrors.Transient(fmt.Errorf("manifest attempt timed out after %s: %w", attemptTimeout, err))
+					}
+				}
+				return struct{}{}, err
 			})
 			end()
 			if err != nil {
@@ -1623,20 +1654,38 @@ func (e *Workflow) reportPrevious(prev model.PreviousRun) {
 // that bound still fits before the caller's deadline, so a finished ladder never
 // sleeps into the reserve the finish window keeps.
 func (e *Workflow) notify(ctx context.Context, ev model.Event, checks failedChecks) (failed, delivered bool) {
-	for _, nb := range e.notifiers {
+	type notifyOutcome struct {
+		checkErr error
+		err      error
+	}
+	outcomes := make([]notifyOutcome, len(e.notifiers))
+	var wg sync.WaitGroup
+	for i, nb := range e.notifiers {
 		if err := checks.err("notifier", nb.name); err != nil {
-			failed = true
-			e.at("notifier", e.notifierType(nb.name), nb.name, human.Failure("notify.check-failed",
-				human.Text("event", ev.Name), human.Text("reason", err.Error())))
+			outcomes[i].checkErr = err
 			continue
 		}
 		bound := time.Duration(0)
 		if b, ok := nb.inst.(notifier.Bounded); ok {
 			bound = b.AttemptTimeout()
 		}
-		_, err := execution.AttemptWithin(ctx, e.retry, "notify "+nb.name, bound, func(ctx context.Context, _ int) (struct{}, error) {
-			return struct{}{}, execution.SafeCall(func() error { return nb.inst.Notify(ctx, ev) })
-		})
+		wg.Add(1)
+		go func(i int, nb notifierBinding, bound time.Duration) {
+			defer wg.Done()
+			_, outcomes[i].err = execution.AttemptWithin(ctx, e.retry, "notify "+nb.name, bound, func(ctx context.Context, _ int) (struct{}, error) {
+				return struct{}{}, execution.SafeCall(func() error { return nb.inst.Notify(ctx, ev) })
+			})
+		}(i, nb, bound)
+	}
+	wg.Wait()
+	for i, nb := range e.notifiers {
+		if err := outcomes[i].checkErr; err != nil {
+			failed = true
+			e.at("notifier", e.notifierType(nb.name), nb.name, human.Failure("notify.check-failed",
+				human.Text("event", ev.Name), human.Text("reason", err.Error())))
+			continue
+		}
+		err := outcomes[i].err
 		if errors.Is(err, notifier.ErrSkipped()) {
 			continue
 		}

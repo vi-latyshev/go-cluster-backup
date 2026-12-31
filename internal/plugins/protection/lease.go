@@ -30,6 +30,7 @@ type LeaseOptions struct {
 	Poll               time.Duration
 	HardBound          time.Duration
 	FinishAllowance    time.Duration
+	Retry              execution.Options
 	HolderNamespaceEnv string
 	HolderPodEnv       string
 	HolderUIDEnv       string
@@ -95,46 +96,124 @@ func (l *Lease) Acquire(ctx context.Context, kind model.RunKind, runID string) (
 	}
 	req := catalog.LeaseRequest{Holder: runID, Kind: kind}
 	req.HolderNamespace, req.HolderPod, req.HolderUID = l.holderIdentity()
-	deadline := time.Now().Add(l.o.Wait)
-	for {
-		claim, err := l.o.Catalog.Acquire(ctx, req)
+	if kind == model.RunKindManual {
+		return l.acquireManual(ctx, req)
+	}
+	return l.acquireScheduled(ctx, req)
+}
+
+func (l *Lease) safeAcquire(ctx context.Context, req catalog.LeaseRequest) (catalog.Lease, error) {
+	return execution.SafeValue(func() (catalog.Lease, error) {
+		return l.o.Catalog.Acquire(ctx, req)
+	})
+}
+
+func (l *Lease) finishAcquire(kind model.RunKind, runID string, claim catalog.Lease, previous string) (*catalog.Lease, catalog.Lease, error) {
+	l.claim, l.held = claim, true
+	l.observationBroken = false
+	l.rememberSettlement()
+	attrs := []human.Attr{human.Text("kind", string(kind)), human.Text("run", runID)}
+	if previous != "" {
+		attrs = append(attrs, human.Text("previous", previous))
+	}
+	l.event(human.New("lease.acquired", attrs...))
+	return &l.claim, catalog.Lease{}, nil
+}
+
+type acquireResult struct {
+	claim    catalog.Lease
+	previous string
+}
+
+// acquireOnce performs one acquire attempt plus an optional takeover step.
+// On catalog.ErrLeaseHeld it returns the currently held claim (updated to the
+// winner if a raced takeover returned ErrLeaseHeld). On errors.ErrUnsupported
+// from either call it returns the raw error so callers short-circuit cleanly.
+func (l *Lease) acquireOnce(ctx context.Context, req catalog.LeaseRequest, livenessRetry execution.Options) (acquireResult, catalog.Lease, error) {
+	claim, err := l.safeAcquire(ctx, req)
+	if err == nil {
+		return acquireResult{claim: claim}, catalog.Lease{}, nil
+	}
+	if errors.Is(err, errors.ErrUnsupported) {
+		return acquireResult{}, catalog.Lease{}, err
+	}
+	if !errors.Is(err, catalog.ErrLeaseHeld) {
+		return acquireResult{}, catalog.Lease{}, err
+	}
+	if !l.mayTakeOver(ctx, req.Kind, livenessRetry, claim) {
+		return acquireResult{}, claim, err
+	}
+	treq := req
+	treq.TakeoverToken = claim.Token
+	taken, terr := l.safeAcquire(ctx, treq)
+	if terr == nil {
+		return acquireResult{claim: taken, previous: claim.Holder}, catalog.Lease{}, nil
+	}
+	if errors.Is(terr, catalog.ErrLeaseHeld) {
+		claim = taken
+	}
+	return acquireResult{}, claim, terr
+}
+
+func (l *Lease) acquireManual(ctx context.Context, req catalog.LeaseRequest) (*catalog.Lease, catalog.Lease, error) {
+	var held catalog.Lease
+	res, err := execution.Attempt(ctx, l.o.Retry, "acquire lease", func(ctx context.Context, _ int) (acquireResult, error) {
+		res, claim, err := l.acquireOnce(ctx, req, l.o.Retry)
 		if err == nil {
-			l.claim, l.held = claim, true
-			l.observationBroken = false
-			l.rememberSettlement()
-			l.event(human.New("lease.acquired", human.Text("kind", string(kind)), human.Text("run", runID)))
-			return &l.claim, catalog.Lease{}, nil
+			return res, nil
 		}
 		if errors.Is(err, errors.ErrUnsupported) {
-			return nil, catalog.Lease{}, leaseUnsupported(kind)
+			return acquireResult{}, pluginerrors.Permanent(err)
 		}
 		if errors.Is(err, catalog.ErrLeaseHeld) {
-			if l.mayTakeOver(ctx, kind, claim) {
-				req.TakeoverToken = claim.Token
-				taken, terr := l.o.Catalog.Acquire(ctx, req)
-				req.TakeoverToken = ""
-				if terr == nil {
-					l.claim, l.held = taken, true
-					l.observationBroken = false
-					l.rememberSettlement()
-					l.event(human.New("lease.acquired", human.Text("kind", string(kind)), human.Text("run", runID),
-						human.Text("previous", claim.Holder)))
-					return &l.claim, catalog.Lease{}, nil
-				}
-				err = terr
-			} else if kind == model.RunKindManual {
-				return nil, claim, err
-			}
+			held = claim
+			return acquireResult{}, pluginerrors.Permanent(err)
+		}
+		return acquireResult{}, err
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, catalog.Lease{}, ctx.Err()
+		}
+		if errors.Is(err, errors.ErrUnsupported) {
+			return nil, catalog.Lease{}, leaseUnsupported(req.Kind)
+		}
+		return nil, held, err
+	}
+	return l.finishAcquire(req.Kind, req.Holder, res.claim, res.previous)
+}
+
+func (l *Lease) acquireScheduled(ctx context.Context, req catalog.LeaseRequest) (*catalog.Lease, catalog.Lease, error) {
+	deadline := time.Now().Add(l.o.Wait)
+	single := execution.Options{Attempts: 1}
+	for {
+		waitCtx, cancel := ctx, func() {}
+		if l.o.Wait > 0 {
+			waitCtx, cancel = context.WithDeadline(ctx, deadline)
+		}
+		res, claim, err := l.acquireOnce(waitCtx, req, single)
+		cancel()
+		if err == nil {
+			return l.finishAcquire(req.Kind, req.Holder, res.claim, res.previous)
+		}
+		if ctx.Err() != nil {
+			return nil, catalog.Lease{}, ctx.Err()
+		}
+		if errors.Is(err, errors.ErrUnsupported) {
+			return nil, catalog.Lease{}, leaseUnsupported(req.Kind)
 		}
 		class, _ := pluginerrors.ClassOf(err)
-		if class == pluginerrors.ClassPermanent || time.Now().After(deadline) {
+		if class == pluginerrors.ClassPermanent || class == pluginerrors.ClassNotFound || !time.Now().Before(deadline) {
 			return nil, claim, err
 		}
-		l.event(human.Warning("lease.waiting", human.Text("kind", string(kind)), human.Text("reason", err.Error())))
+		l.event(human.Warning("lease.waiting", human.Text("kind", string(req.Kind)), human.Text("reason", err.Error())))
 		select {
 		case <-ctx.Done():
 			return nil, catalog.Lease{}, ctx.Err()
-		case <-time.After(l.o.Poll):
+		case <-time.After(min(l.o.Poll, time.Until(deadline))):
+		}
+		if !time.Now().Before(deadline) {
+			return nil, claim, err
 		}
 	}
 }
@@ -152,8 +231,8 @@ func (l *Lease) Acquire(ctx context.Context, kind model.RunKind, runID string) (
 //
 // A missing, unsupported or failed liveness check counts as alive: nobody takes
 // a claim over on a guess.
-func (l *Lease) mayTakeOver(ctx context.Context, kind model.RunKind, claim catalog.Lease) bool {
-	terminated, definitive, provable := l.holderTerminated(ctx, claim)
+func (l *Lease) mayTakeOver(ctx context.Context, kind model.RunKind, retry execution.Options, claim catalog.Lease) bool {
+	terminated, definitive, provable := l.holderTerminated(ctx, retry, claim)
 	if !provable || !terminated {
 		return false
 	}
@@ -175,18 +254,24 @@ func (l *Lease) hardBoundPassed(claim catalog.Lease) bool {
 // holderTerminated asks the catalog's optional liveness capability. provable is
 // false when the capability is absent, answers errors.ErrUnsupported, or the
 // check failed — and an unprovable holder always counts as alive.
-func (l *Lease) holderTerminated(ctx context.Context, claim catalog.Lease) (terminated, definitive, provable bool) {
+func (l *Lease) holderTerminated(ctx context.Context, retry execution.Options, claim catalog.Lease) (terminated, definitive, provable bool) {
 	liveness, ok := l.o.Catalog.(catalog.Liveness)
 	if !ok {
 		return false, false, false
 	}
 	type verdict struct{ terminated, definitive bool }
-	v, err := execution.SafeValue(func() (verdict, error) {
-		t, d, err := liveness.HolderState(ctx, claim)
-		return verdict{t, d}, err
+	v, err := execution.Attempt(ctx, retry, "check lease holder", func(ctx context.Context, _ int) (verdict, error) {
+		res, err := execution.SafeValue(func() (verdict, error) {
+			t, d, err := liveness.HolderState(ctx, claim)
+			return verdict{t, d}, err
+		})
+		if errors.Is(err, errors.ErrUnsupported) {
+			return verdict{}, pluginerrors.Permanent(err)
+		}
+		return res, err
 	})
 	if err != nil {
-		if !errors.Is(err, errors.ErrUnsupported) {
+		if !errors.Is(err, errors.ErrUnsupported) && ctx.Err() == nil {
 			l.event(human.Warning("lease.liveness.failed",
 				human.Text("run", claim.Holder), human.Text("reason", "the holder counts as alive: "+err.Error())))
 		}
@@ -235,6 +320,16 @@ func (l *Lease) rememberSettlement() {
 // Claim returns the claim this lease currently holds.
 func (l *Lease) Claim() (catalog.Lease, bool) { return l.claim, l.held }
 
+func (l *Lease) attemptWrite(ctx context.Context, what string, fn func(context.Context) error) error {
+	return execution.AttemptErr(ctx, l.o.Retry, what, func(ctx context.Context, _ int) error {
+		err := execution.SafeCall(func() error { return fn(ctx) })
+		if errors.Is(err, errors.ErrUnsupported) {
+			return pluginerrors.Permanent(err)
+		}
+		return err
+	})
+}
+
 // MarkUncertainty durably adds this holder's run id to the record's pending set
 // before its first potentially asynchronous write — an accepted multipart
 // commit, an HTTP 202. The record is durable and shared: a crash from here on
@@ -255,7 +350,9 @@ func (l *Lease) MarkUncertainty(ctx context.Context) error {
 	}
 	pending := l.claim
 	pending.Uncertainty = &next
-	if err := l.o.Catalog.MarkUncertainty(ctx, pending); err != nil {
+	if err := l.attemptWrite(ctx, "mark lease uncertainty", func(ctx context.Context) error {
+		return l.o.Catalog.MarkUncertainty(ctx, pending)
+	}); err != nil {
 		return fmt.Errorf("marking that provider writes may settle after this run: %w", err)
 	}
 	l.claim = pending
@@ -283,7 +380,9 @@ func (l *Lease) ClearUncertainty(ctx context.Context) error {
 	if !l.held {
 		return errors.New("clearing a claim this run does not hold")
 	}
-	if err := l.o.Catalog.ClearUncertainty(ctx, l.claim); err != nil {
+	if err := l.attemptWrite(ctx, "clear lease uncertainty", func(ctx context.Context) error {
+		return l.o.Catalog.ClearUncertainty(ctx, l.claim)
+	}); err != nil {
 		l.event(human.Warning("lease.uncertain.failed",
 			human.Text("run", l.claim.Holder), human.Text("reason", "the record stays uncertain: "+err.Error())))
 		return fmt.Errorf("clearing the record's uncertainty: %w", err)
@@ -313,7 +412,9 @@ func (l *Lease) BeginObservation(ctx context.Context) error {
 		return fmt.Errorf("recording the observation attempt: %w", errors.ErrUnsupported)
 	}
 	next := pendingToken(l.claim.Uncertainty.Digest)
-	if err := observer.ObserveUncertainty(ctx, l.claim, next); err != nil {
+	if err := l.attemptWrite(ctx, "begin uncertainty observation", func(ctx context.Context) error {
+		return observer.ObserveUncertainty(ctx, l.claim, next)
+	}); err != nil {
 		// The marker is not durable: the attempt is broken, and Release makes one
 		// invalidating observation so the chain cannot bridge this run.
 		l.observationBroken = true
@@ -422,7 +523,9 @@ func (l *Lease) observeWriterUncertainty(ctx context.Context, digest string) err
 	if !ok {
 		return fmt.Errorf("recording the uncertainty survey: %w", errors.ErrUnsupported)
 	}
-	if err := observer.ObserveUncertainty(ctx, l.claim, digest); err != nil {
+	if err := l.attemptWrite(ctx, "record uncertainty observation", func(ctx context.Context) error {
+		return observer.ObserveUncertainty(ctx, l.claim, digest)
+	}); err != nil {
 		return fmt.Errorf("recording the uncertainty survey: %w", err)
 	}
 	if l.claim.Uncertainty != nil {
@@ -452,8 +555,12 @@ func (l *Lease) Release(ctx context.Context) error {
 	l.invalidateBrokenObservation(ctx)
 	rel, cancel := context.WithTimeout(ctx, l.o.FinishAllowance)
 	defer cancel()
-	err := l.o.Catalog.Release(rel, l.claim)
-	l.held = false
+	err := l.attemptWrite(rel, "release lease", func(ctx context.Context) error {
+		return l.o.Catalog.Release(ctx, l.claim)
+	})
+	if err == nil || ctx.Err() == nil {
+		l.held = false
+	}
 	if err != nil {
 		l.event(human.Warning("lease.release.failed",
 			human.Text("run", l.claim.Holder), human.Text("reason", err.Error())))
@@ -476,13 +583,16 @@ func (l *Lease) invalidateBrokenObservation(ctx context.Context) {
 	if !ok {
 		return
 	}
-	if err := observer.ObserveUncertainty(ctx, l.claim, ""); err != nil {
+	if err := execution.SafeCall(func() error {
+		return observer.ObserveUncertainty(ctx, l.claim, "")
+	}); err != nil {
 		l.event(human.Warning("lease.uncertain.failed",
 			human.Text("run", l.claim.Holder), human.Text("reason", "the failed observation attempt stays recorded: "+err.Error())))
 		return
 	}
 	l.claim.Uncertainty.Digest = ""
 	l.clean, l.completed = true, ""
+	l.observationBroken = false
 }
 
 // PendingRemovalBound is the upper bound of one durable record write — the
@@ -526,7 +636,9 @@ func (l *Lease) RemoveOwnPending(ctx context.Context) error {
 	next.RunIDs = ids
 	pending := l.claim
 	pending.Uncertainty = &next
-	if err := l.o.Catalog.MarkUncertainty(ctx, pending); err != nil {
+	if err := l.attemptWrite(ctx, "remove own pending mark", func(ctx context.Context) error {
+		return l.o.Catalog.MarkUncertainty(ctx, pending)
+	}); err != nil {
 		return fmt.Errorf("removing this run from the record's pending set: %w", err)
 	}
 	l.claim = pending

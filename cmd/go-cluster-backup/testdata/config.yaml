@@ -121,6 +121,7 @@ discoveries:
               compression: none
               connect_attempts: 6
               connect_interval: 5s
+              lock_wait_timeout: 1m
               all_databases: true
               exclude_databases: ["postgres"]
       volumes:
@@ -160,6 +161,7 @@ sources:
       compression: none
       connect_attempts: 6
       connect_interval: 5s
+      lock_wait_timeout: 1m
       all_databases: false
       exclude_databases: []
   postgres_globals:
@@ -178,6 +180,7 @@ sources:
       role_hashes: false
       connect_attempts: 6
       connect_interval: 5s
+      lock_wait_timeout: 1m
   search_cache:
     type: redis
     artifact: {group: caches, name: search, importance: best_effort, sensitivity: plain}

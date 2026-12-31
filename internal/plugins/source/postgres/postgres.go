@@ -45,6 +45,7 @@ type Config struct {
 	Compression     string               `json:"compression" doc:"pg_dump --compress argument, e.g. none or zstd:3"`
 	ConnectAttempts int                  `json:"connect_attempts" doc:"TCP connect attempts before a dump gives up"`
 	ConnectInterval model.Duration       `json:"connect_interval" doc:"wait between connect attempts; also the per-attempt dial timeout"`
+	LockWaitTimeout model.Duration       `json:"lock_wait_timeout" doc:"maximum wait for PostgreSQL table locks (pg_dump --lock-wait-timeout) and control-plane psql queries (lock_timeout and statement_timeout); 0s disables"`
 	// AllDatabases makes this instance enumerate the server's databases instead
 	// of dumping one: the planning layer builds one source per database, and each of
 	// those artifacts carries the database it holds.
@@ -142,11 +143,12 @@ func (s *Source) Dump(ctx context.Context, dst io.Writer) error {
 }
 
 func (s *Source) dumpArgs() []string {
-	return []string{
+	args := []string{
 		"-F" + formatFlag[s.cfg.Format],
 		"--compress=" + s.cfg.Compression,
-		pgclient.DBNameArg(s.cfg.Database),
 	}
+	args = append(args, s.conn.LockWaitTimeoutArgs()...)
+	return append(args, pgclient.DBNameArg(s.cfg.Database))
 }
 
 // Units enumerates the server's databases as one artifact each: with
@@ -178,7 +180,7 @@ func (s *Source) Units(ctx context.Context) ([]source.Unit, error) {
 	if err != nil {
 		return nil, err
 	}
-	out, err := s.query(ctx, suite, pass, s.cfg.Database, unitsQuery)
+	out, err := s.conn.Query(ctx, suite, pass, s.cfg.Database, unitsQuery)
 	if err != nil {
 		return nil, err
 	}
@@ -205,14 +207,6 @@ func (s *Source) Units(ctx context.Context) ([]source.Unit, error) {
 			s.cfg.Address, len(s.cfg.ExcludeDatabases)))
 	}
 	return units, nil
-}
-
-// query runs one -At query as this instance's role and returns what the
-// server answered. The password reaches psql through the environment, never a
-// command line.
-func (s *Source) query(ctx context.Context, suite pgclient.Suite, pass, database, query string) (string, error) {
-	cmd := s.conn.Command(ctx, suite, "psql", pass, pgclient.DBNameArg(database), "-At", "-c", query)
-	return s.conn.Output(ctx, cmd)
 }
 
 // unitConfig is the config one unit is dumped with: the instance's own with the

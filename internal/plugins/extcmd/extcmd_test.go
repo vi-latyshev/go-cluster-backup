@@ -107,6 +107,13 @@ func TestRunMergesStreamsAndHonoursTimeout(t *testing.T) {
 	}
 }
 
+func TestRunTimeoutIsTransient(t *testing.T) {
+	_, err := extcmd.Run(context.Background(), 20*time.Millisecond, "/bin/sleep", nil, "10")
+	if class, _ := pluginerrors.ClassOf(err); class != pluginerrors.ClassTransient {
+		t.Fatalf("timed out run = %v (class %q), want transient", err, class)
+	}
+}
+
 func TestWaitTCP(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -169,6 +176,18 @@ func TestWaitTCPReturnsOnCancellationDuringTheWait(t *testing.T) {
 	}()
 	if err := extcmd.WaitTCP(ctx, "127.0.0.1", "1", 50, 200*time.Millisecond); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled wait = %v, want context.Canceled", err)
+	}
+}
+
+func TestWaitTCPNoTrailingSleep(t *testing.T) {
+	start := time.Now()
+	err := extcmd.WaitTCP(context.Background(), "127.0.0.1", "1", 1, 5*time.Second)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("an unreachable address was accepted")
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("WaitTCP slept after final attempt: took %s, want < 1s", elapsed)
 	}
 }
 

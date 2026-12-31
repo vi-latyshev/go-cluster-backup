@@ -20,6 +20,7 @@ package pgclient
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -43,7 +44,12 @@ type ConnConfig struct {
 	ClientDirs      []string
 	ConnectAttempts int
 	ConnectInterval model.Duration
+	LockWaitTimeout model.Duration
 }
+
+// maxLockWaitTimeout is PostgreSQL's INT_MAX millisecond limit (2147483647ms),
+// which also prevents int64 overflow when rounding up in LockWaitTimeoutMS.
+const maxLockWaitTimeout = math.MaxInt32 * time.Millisecond
 
 // Conn is one source's connection settings and the cache of its local client
 // suites. The cache is per instance and never process-global: two instances of
@@ -94,6 +100,11 @@ func New(cfg ConnConfig) (*Conn, error) {
 	if cfg.ConnectInterval.Std() <= 0 {
 		errs = append(errs, errors.New("connect_interval must be positive"))
 	}
+	if d := cfg.LockWaitTimeout.Std(); d < 0 {
+		errs = append(errs, errors.New("lock_wait_timeout must not be negative"))
+	} else if d > maxLockWaitTimeout {
+		errs = append(errs, fmt.Errorf("lock_wait_timeout must not exceed %s", maxLockWaitTimeout))
+	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
@@ -117,6 +128,25 @@ func (c *Conn) ReadPassword() (string, error) {
 // password is never here.
 func (c *Conn) ConnArgs() []string {
 	return []string{"-h", c.host, "-p", c.port, "-U", c.cfg.Username}
+}
+
+// LockWaitTimeoutMS returns the configured lock wait timeout in milliseconds,
+// rounded up, or 0 when unset.
+func (c *Conn) LockWaitTimeoutMS() int64 {
+	d := c.cfg.LockWaitTimeout.Std()
+	if d <= 0 {
+		return 0
+	}
+	return int64((d + time.Millisecond - 1) / time.Millisecond)
+}
+
+// LockWaitTimeoutArgs returns the client arguments enforcing lock_wait_timeout.
+func (c *Conn) LockWaitTimeoutArgs() []string {
+	ms := c.LockWaitTimeoutMS()
+	if ms == 0 {
+		return nil
+	}
+	return []string{"--lock-wait-timeout=" + strconv.FormatInt(ms, 10)}
 }
 
 // Env is the process environment one command runs with: the configured

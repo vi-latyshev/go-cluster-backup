@@ -108,9 +108,7 @@ func (c *Conn) ServerMajor(ctx context.Context, pass, database string) (int, err
 	if err != nil {
 		return 0, err
 	}
-	cmd := c.Command(ctx, newest(suites), "psql", pass, DBNameArg(database), "-At",
-		"-c", "select current_setting('server_version_num')")
-	out, err := c.Output(ctx, cmd)
+	out, err := c.Query(ctx, newest(suites), pass, database, "select current_setting('server_version_num')")
 	if err != nil {
 		return 0, err
 	}
