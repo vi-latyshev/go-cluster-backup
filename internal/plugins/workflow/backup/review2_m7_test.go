@@ -23,7 +23,7 @@ type reviewMarkerFailure struct {
 func (r *reviewMarkerFailure) ObserveUncertainty(ctx context.Context, lease catalog.Lease, digest string) error {
 	r.observes++
 	if r.observes == 3 {
-		return errors.New("catalog marker unavailable")
+		return pluginerrors.Permanent(errors.New("catalog marker unavailable"))
 	}
 	return r.Leaser.ObserveUncertainty(ctx, lease, digest)
 }

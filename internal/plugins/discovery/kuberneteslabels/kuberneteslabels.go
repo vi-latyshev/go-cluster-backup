@@ -1241,6 +1241,7 @@ const example = `{
           "compression": "none",
           "connect_attempts": 6,
           "connect_interval": "5s",
+          "lock_wait_timeout": "1m",
           "all_databases": true,
           "exclude_databases": []
         }

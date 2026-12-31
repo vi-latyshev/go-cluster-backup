@@ -65,7 +65,7 @@ type Config struct {
 	Root               string               `json:"root" required:"true" doc:"folder under app:/ acting as the storage root, e.g. app:/cluster-backup"`
 	PermanentDelete    bool                 `json:"permanent_delete" required:"true" doc:"true deletes an object instead of moving it to the trash, so space is freed at once"`
 	PruneKeepDepth     int                  `json:"prune_keep_depth" doc:"leading path segments under the root the emptiness cleanup never removes: 1 keeps the first key segment (the runs/ grouping) unpruned, 0 prunes every folder below the root"`
-	RequestTimeout     model.Duration       `json:"request_timeout" doc:"timeout of one API request; the bulk upload and download stream under the caller's deadline instead"`
+	RequestTimeout     model.Duration       `json:"request_timeout" doc:"time until the response headers of one HTTP request; the bulk upload and a download body stream under the caller's deadline"`
 	CommitPollInterval model.Duration       `json:"commit_poll_interval" doc:"wait between visibility polls after an accepted upload"`
 	CommitPollTimeout  model.Duration       `json:"commit_poll_timeout" doc:"total time a Put waits for the uploaded object to become visible"`
 }
@@ -694,15 +694,31 @@ func (s *Storage) Get(ctx context.Context, key string, dst io.Writer) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, href, nil)
+	// request_timeout bounds the wait for the response headers only: the body is
+	// a stream and belongs to the caller's deadline. A timer that could not be
+	// stopped has cancelled the request already, so whatever answer still
+	// arrived is not one to read.
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodGet, href, nil)
 	if err != nil {
 		return pluginerrors.Permanent(err)
 	}
+	timer := time.AfterFunc(s.cfg.RequestTimeout.Std(), cancel)
 	resp, err := s.http.Do(req)
+	timedOut := !timer.Stop()
+	if resp != nil {
+		defer func() { _ = resp.Body.Close() }()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if timedOut {
+		return pluginerrors.Transient(fmt.Errorf("download data for %s: no response within request_timeout %s", full, s.cfg.RequestTimeout))
+	}
 	if err != nil {
 		return transportError(ctx, err, "download data for "+full)
 	}
-	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound {
 		return pluginerrors.NotFound(fmt.Errorf("object %s is definitely absent", full))
 	}

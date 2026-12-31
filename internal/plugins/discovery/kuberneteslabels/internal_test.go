@@ -373,8 +373,10 @@ func TestSecretValueThatIsNotBase64(t *testing.T) {
 
 // TestProofErrorKeepsEveryClass: the helper that wraps a node read keeps the
 // API's own class — 403 permanent with the remedy, 404 not-found, a timeout or
-// 5xx transient with the retry wording — and marks only a cause with no class
-// of its own permanent, because a retry would ask the same question.
+// 5xx transient with the retry wording — leaves unclassified context
+// cancellation and deadline expiry unclassified without the remedy, and marks
+// only any other cause with no class of its own permanent, because a retry
+// would ask the same question.
 func TestProofErrorKeepsEveryClass(t *testing.T) {
 	const remedy = "grant get on nodes"
 	cases := []struct {
@@ -383,11 +385,15 @@ func TestProofErrorKeepsEveryClass(t *testing.T) {
 		class   pluginerrors.Class
 		remedy  bool
 		retried bool
+		wrapErr error
 	}{
-		{"permanent", pluginerrors.Permanent(errors.New("denied")), pluginerrors.ClassPermanent, true, false},
-		{"transient", pluginerrors.Transient(errors.New("503")), pluginerrors.ClassTransient, false, true},
-		{"not found", pluginerrors.NotFound(errors.New("missing")), pluginerrors.ClassNotFound, false, false},
-		{"unclassified", errors.New("mismatch"), pluginerrors.ClassPermanent, true, false},
+		{"permanent", pluginerrors.Permanent(errors.New("denied")), pluginerrors.ClassPermanent, true, false, nil},
+		{"transient", pluginerrors.Transient(errors.New("503")), pluginerrors.ClassTransient, false, true, nil},
+		{"transient deadline", pluginerrors.Transient(context.DeadlineExceeded), pluginerrors.ClassTransient, false, true, context.DeadlineExceeded},
+		{"not found", pluginerrors.NotFound(errors.New("missing")), pluginerrors.ClassNotFound, false, false, nil},
+		{"unclassified", errors.New("mismatch"), pluginerrors.ClassPermanent, true, false, nil},
+		{"canceled", context.Canceled, "", false, false, context.Canceled},
+		{"deadline exceeded", context.DeadlineExceeded, "", false, false, context.DeadlineExceeded},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -400,6 +406,9 @@ func TestProofErrorKeepsEveryClass(t *testing.T) {
 			}
 			if got := strings.Contains(err.Error(), "read again"); got != tc.retried {
 				t.Errorf("retry wording present = %t, want %t: %v", got, tc.retried, err)
+			}
+			if tc.wrapErr != nil && !errors.Is(err, tc.wrapErr) {
+				t.Errorf("errors.Is(%v, %v) = false, want true", err, tc.wrapErr)
 			}
 		})
 	}

@@ -29,7 +29,7 @@ func Apply(lr *loader.Registry, factories *instances.Registry) error {
 		// doctor and preflight prove them through this instance's CheckBinaries
 		// capability instead of a metadata list a valid client_dirs deployment
 		// would fail.
-		Example: []byte(`{"address": "postgres.example.svc.cluster.local:5432", "database": "app", "username": "app", "password": {"file": "/run/secrets/postgres/password"}, "client_dirs": ["/usr/libexec/postgresql19", "/usr/libexec/postgresql18", "/usr/libexec/postgresql17"], "format": "custom", "compression": "none", "connect_attempts": 6, "connect_interval": "5s", "all_databases": true, "exclude_databases": ["postgres"]}`),
+		Example: []byte(`{"address": "postgres.example.svc.cluster.local:5432", "database": "app", "username": "app", "password": {"file": "/run/secrets/postgres/password"}, "client_dirs": ["/usr/libexec/postgresql19", "/usr/libexec/postgresql18", "/usr/libexec/postgresql17"], "format": "custom", "compression": "none", "connect_attempts": 6, "connect_interval": "5s", "lock_wait_timeout": "1m", "all_databases": true, "exclude_databases": ["postgres"]}`),
 		New: func(ctx context.Context, cfg Config, _ instances.Deps) (source.Source, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -61,6 +61,7 @@ func Apply(lr *loader.Registry, factories *instances.Registry) error {
 				ClientDirs:      cfg.ClientDirs,
 				ConnectAttempts: cfg.ConnectAttempts,
 				ConnectInterval: cfg.ConnectInterval,
+				LockWaitTimeout: cfg.LockWaitTimeout,
 			})
 			if err != nil {
 				return nil, err

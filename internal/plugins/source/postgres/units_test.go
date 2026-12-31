@@ -24,7 +24,7 @@ func unitsConfigPath(t *testing.T, addr, passwordPath string, exclude ...string)
 		"password":    map[string]any{"file": passwordPath},
 		"client_dirs": []string{noSuiteDir(t)},
 		"format":      "custom", "compression": "none",
-		"connect_attempts": 2, "connect_interval": "20ms",
+		"connect_attempts": 2, "connect_interval": "20ms", "lock_wait_timeout": "1m",
 		"all_databases": true, "exclude_databases": exclude,
 	})
 	if err != nil {
@@ -91,6 +91,9 @@ func TestUnitsEnumeratesEveryDatabase(t *testing.T) {
 	}
 	if cfg["connect_interval"] != "20ms" {
 		t.Fatalf("unit config connect_interval = %v, want the duration the instance carries", cfg["connect_interval"])
+	}
+	if cfg["lock_wait_timeout"] != "1m0s" {
+		t.Fatalf("unit config lock_wait_timeout = %v, want the duration the instance carries", cfg["lock_wait_timeout"])
 	}
 	// The strict decoder is the proof the round trip lost nothing: a Secret or
 	// a duration marshalled into a shape the plugin does not decode would be
@@ -261,7 +264,7 @@ func TestUnitsReportsAFailedQuery(t *testing.T) {
 		"password":    map[string]any{"file": passwordFile(t)},
 		"client_dirs": []string{dir},
 		"format":      "custom", "compression": "none",
-		"connect_attempts": 2, "connect_interval": "20ms",
+		"connect_attempts": 2, "connect_interval": "20ms", "lock_wait_timeout": "1m",
 		"all_databases": true, "exclude_databases": []string{},
 	}
 	b, err := json.Marshal(raw)

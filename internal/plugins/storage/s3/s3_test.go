@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -692,6 +693,44 @@ func TestGetFailureIsTransient(t *testing.T) {
 	f.failAlways["get"] = http.StatusInternalServerError
 	if err := s.Get(context.Background(), "k", io.Discard); err == nil || classOf(err) != pluginerrors.ClassTransient {
 		t.Fatalf("a failed download: got %v", err)
+	}
+}
+
+// TestGetCancelBeforeHeadersReturnsContextCanceled proves caller cancellation
+// while waiting for response headers returns context.Canceled (unclassified),
+// never ClassTransient.
+func TestGetCancelBeforeHeadersReturnsContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	entered := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(entered) })
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+	s, _ := newStorage(t, func(raw map[string]any) {
+		raw["endpoint"] = srv.URL
+		raw["request_timeout"] = "1h"
+	})
+	done := make(chan error, 1)
+	go func() { done <- s.Get(ctx, "a.bin", io.Discard) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("get request never reached the server")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err %v, want context.Canceled", err)
+		}
+		if class := classOf(err); class != "" {
+			t.Errorf("class %q, want unclassified for caller cancellation", class)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Get did not return after its context was cancelled")
 	}
 }
 

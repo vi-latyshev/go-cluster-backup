@@ -45,6 +45,7 @@ type Config struct {
 	RoleHashes      bool                 `json:"role_hashes" required:"true" doc:"true emits the roles' password hashes (pg_dumpall's default); false passes --no-role-passwords. Either way role settings can carry secrets, so the artifact is credential content"`
 	ConnectAttempts int                  `json:"connect_attempts" doc:"TCP connect attempts before a dump gives up"`
 	ConnectInterval model.Duration       `json:"connect_interval" doc:"wait between connect attempts; also the per-attempt dial timeout"`
+	LockWaitTimeout model.Duration       `json:"lock_wait_timeout" doc:"maximum wait for PostgreSQL locks (pg_dumpall --lock-wait-timeout and lock_timeout) and control-plane psql queries; 0s disables"`
 }
 
 type Source struct {
@@ -122,7 +123,12 @@ func (s *Source) Dump(ctx context.Context, dst io.Writer) error {
 	if !s.cfg.RoleHashes {
 		args = append(args, "--no-role-passwords")
 	}
-	_, err = s.conn.Stream(ctx, s.conn.Command(ctx, suite, "pg_dumpall", pass, args...), dst)
+	args = append(args, s.conn.LockWaitTimeoutArgs()...)
+	cmd := s.conn.Command(ctx, suite, "pg_dumpall", pass, args...)
+	if ms := s.conn.LockWaitTimeoutMS(); ms > 0 {
+		cmd.Env = pgclient.AppendPGOptions(cmd.Env, fmt.Sprintf("-c lock_timeout=%d", ms))
+	}
+	_, err = s.conn.Stream(ctx, cmd, dst)
 	return err
 }
 

@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	pluginerrors "github.com/vi-latyshev/go-cluster-backup/internal/plugins/errors"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/extcmd"
@@ -22,6 +24,8 @@ func (c *Conn) Command(ctx context.Context, suite Suite, bin, pass string, args 
 	argv := append(c.ConnArgs(), "--no-password")
 	argv = append(argv, args...)
 	cmd := exec.CommandContext(ctx, suite.Path(bin), argv...)
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	cmd.WaitDelay = cancelWaitDelay
 	cmd.Env = c.Env(pass)
 	return cmd
 }
@@ -46,7 +50,12 @@ func (c *Conn) Stream(ctx context.Context, cmd *exec.Cmd, dst io.Writer) (int64,
 	}
 	n, copyErr := pluginio.CopyContext(ctx, dst, stdout)
 	if copyErr != nil {
-		_ = cmd.Process.Kill()
+		_ = stdout.Close()
+		if ctx.Err() == nil || cmd.Cancel == nil {
+			_ = cmd.Process.Signal(os.Interrupt)
+			timer := time.AfterFunc(cancelWaitDelay, func() { _ = cmd.Process.Kill() })
+			defer timer.Stop()
+		}
 		_ = cmd.Wait()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return n, ctxErr
@@ -88,6 +97,32 @@ func (c *Conn) Output(ctx context.Context, cmd *exec.Cmd) (string, error) {
 	return extcmd.Output(ctx, cmd, classifyExit)
 }
 
+// AppendPGOptions returns env with extra appended to any existing PGOPTIONS
+// value so later options override earlier ones while unrelated options survive.
+func AppendPGOptions(env []string, extra string) []string {
+	var existing string
+	for _, e := range env {
+		if v, ok := strings.CutPrefix(e, "PGOPTIONS="); ok {
+			existing = strings.TrimSpace(v)
+		}
+	}
+	val := extra
+	if existing != "" {
+		val = existing + " " + extra
+	}
+	return extcmd.ReplaceEnv(env, "PGOPTIONS="+val)
+}
+
+// Query runs a single psql query against database and returns unaligned,
+// tuple-only stdout.
+func (c *Conn) Query(ctx context.Context, suite Suite, pass, database, query string) (string, error) {
+	cmd := c.Command(ctx, suite, "psql", pass, DBNameArg(database), "-At", "-c", query)
+	if ms := c.LockWaitTimeoutMS(); ms > 0 {
+		cmd.Env = AppendPGOptions(cmd.Env, fmt.Sprintf("-c lock_timeout=%d -c statement_timeout=%d", ms, ms))
+	}
+	return c.Output(ctx, cmd)
+}
+
 // DBNameArg passes a database name as a libpq conninfo value, never as a bare
 // argument: a server's own database name may contain '=', a space or a leading
 // '--', and a bare one either becomes another keyword's value or another
@@ -96,6 +131,10 @@ func (c *Conn) Output(ctx context.Context, cmd *exec.Cmd) (string, error) {
 func DBNameArg(name string) string {
 	return "--dbname=dbname='" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(name) + "'"
 }
+
+// cancelWaitDelay bounds how long a command gets to exit after SIGINT before
+// it is killed.
+var cancelWaitDelay = 5 * time.Second
 
 // stdoutPipe is the pipe a command's output streams through. It is a variable
 // because os.Pipe can fail on a host out of descriptors, which no test can make
@@ -117,7 +156,7 @@ var (
 	// A connection the server never answered is worth another attempt; a
 	// credential the server refused is not.
 	transientRe = sync.OnceValue(func() *regexp.Regexp {
-		return regexp.MustCompile(`(?i)connection refused|connection timed out|could not connect|connection reset|no route to host|i/o timeout|the database system is starting up|is in recovery|terminating connection due to|server closed the connection unexpectedly`)
+		return regexp.MustCompile(`(?i)connection refused|connection timed out|could not connect|connection reset|no route to host|i/o timeout|the database system is starting up|is in recovery|terminating connection due to|server closed the connection unexpectedly|canceling statement due to (?:lock|statement) timeout`)
 	})
 	permanentRe = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`(?i)password authentication failed|authentication failed|no pg_hba.conf entry|does not exist|permission denied|too many connections|server version mismatch`)

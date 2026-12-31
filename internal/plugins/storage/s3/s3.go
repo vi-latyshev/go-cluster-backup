@@ -422,6 +422,9 @@ func (s *Storage) Get(ctx context.Context, key string, dst io.Writer) error {
 	if out != nil && out.Body != nil {
 		defer func() { _ = out.Body.Close() }()
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if timedOut {
 		return pluginerrors.Transient(fmt.Errorf("get %s: no response within request_timeout %s", full, s.cfg.RequestTimeout))
 	}

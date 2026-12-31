@@ -678,7 +678,7 @@ per delivery, so a rotated Secret is visible without rebuilding the notifier.
 | Key | What it bounds |
 |---|---|
 | `run.deadline` | the whole run: the context every artifact and storage call runs under |
-| `run.finish_allowance` | the ending beyond that deadline; the manifests take its first half and are written together, so a storage that stalls on its own manifest costs only its own record, while the finished notification keeps the second half, minus the reserve for the catalog write when this run marked the record. Its retries stop once a wait plus one attempt (a webhook's `timeout`) no longer fits before the window ends |
+| `run.finish_allowance` | the ending beyond that deadline; the manifests take its first half and are written together, so a storage that stalls on its own manifest costs only its own record (when `run.retry.attempts > 1`, each manifest attempt is bounded to `window / 2`), while the finished notification keeps the second half, minus the reserve for the catalog write when this run marked the record. Notifiers run concurrently and log in config order; retries stop once a wait plus one attempt (a webhook's `timeout`) no longer fits before the window ends. Before lease release on normal finish, any remaining open own multipart uploads are aborted, bounded by `abort_total` |
 | `run.max_artifact_bytes` | one artifact: a source that would produce more is stopped and that artifact fails, so one oversized volume cannot fill the spool |
 | `run.spool_reserve_bytes` | free space kept free in the spool; below it an artifact fails rather than filling the filesystem |
 | `restore.spool_reserve_bytes` | free space kept beyond the object being written to the restore spool, checked before the first byte and during every write |
@@ -743,7 +743,9 @@ min(storages, `run.storage_parallelism`) × `call_parallelism` parts in flight.
 Yandex listing uses `internal/plugins/treewalk` to walk folders in parallel,
 bounded by the same `call_parallelism`, without a nested shared semaphore or
 another concurrency knob. A failed List attempt exposes no partial page; its
-retry replays the full traversal from the input token, without checkpoints.
+retry replays the full traversal from the input token, without checkpoints. On
+downloads, `request_timeout` bounds only the wait for response headers; the
+streaming body continues under the caller context.
 
 ### Shutdown
 
@@ -786,6 +788,10 @@ created by the deployment, never run history. Its settings are:
   and a patch), at most half the window.
 - `lease_key`: ConfigMap data key for the lease; defaults to `lease.json`.
 
+Durable lease CAS writes retry transient errors under `run.retry`, and a
+missing catalog ConfigMap (`not_found`) fails immediately without waiting
+`run.lease_wait`.
+
 Previous-run information belongs to `reporting` (see [Message](#message)).
 
 For rollout from a catalog that stored history, stop scheduled and manual writers
@@ -821,8 +827,9 @@ over only on a fact that holds on this deployment:
 Never on a clock alone. An absent pod alone proves nothing (a forced deletion
 removes the object while the process may still run); a running or pending pod, a
 partial identity, an absent capability, `errors.ErrUnsupported` and a failed
-check all count as alive. A manual run refuses a live claim at once; a scheduled
-run waits `run.lease_wait` and then gives up. Both end through the common finish:
+check all count as alive. A manual run retries transient acquire errors under `run.retry` and refuses a
+live claim at once; a scheduled run waits `run.lease_wait` (failing immediately
+on permanent or `not_found` errors) and then gives up. Both end through the common finish:
 the outcome is `failed`, the reason is in the report (`.Run.Lease` names the
 holder on a refusal), and the finished notification is sent. A catalog that
 cannot hold a lease at all leaves a manual run unable to start (exit 1) and a
@@ -983,6 +990,13 @@ verify.
 (locally, from the merged defaults) rather than a hand-written `PATH` list, so a
 wrong-major or missing directory fails before the image or the run reaches a
 database.
+
+Both `postgres` and `postgres_globals` accept `lock_wait_timeout` (default `1m`;
+`0s` disables). It passes `--lock-wait-timeout` (rounded up to milliseconds) to
+`pg_dump` and `pg_dumpall`, sets `PGOPTIONS` `lock_timeout` on `pg_dumpall`, and
+sets `lock_timeout` and `statement_timeout` on control-plane `psql` queries.
+Lock and statement timeouts are classified as transient. When canceled, child
+commands receive `SIGINT` before escalating to `SIGKILL` after 5s.
 
 ### PostgreSQL roles and globals
 

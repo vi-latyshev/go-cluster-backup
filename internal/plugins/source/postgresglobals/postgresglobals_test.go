@@ -81,10 +81,12 @@ func configPath(t *testing.T, addr string, rolePasswords bool, password string) 
 	t.Helper()
 	raw, err := json.Marshal(map[string]any{
 		"address": addr, "username": "app",
-		"password":         map[string]any{"file": password},
-		"client_dirs":      []string{filepath.Join(t.TempDir(), "postgresql18")},
-		"role_hashes":      rolePasswords,
-		"connect_attempts": 2, "connect_interval": "20ms",
+		"password":          map[string]any{"file": password},
+		"client_dirs":       []string{filepath.Join(t.TempDir(), "postgresql18")},
+		"role_hashes":       rolePasswords,
+		"connect_attempts":  2,
+		"connect_interval":  "20ms",
+		"lock_wait_timeout": "1m",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -135,7 +137,7 @@ func stubs(t *testing.T, names ...string) {
 	for _, name := range names {
 		script := `#!/bin/sh
 printf '%s\n' "$@" > "$STUB_LOG/argv.` + name + `"
-env | grep -E '^(PGPASSWORD|PGCONNECT_TIMEOUT)=' > "$STUB_LOG/env.` + name + `"
+env | grep -E '^(PGPASSWORD|PGCONNECT_TIMEOUT|PGOPTIONS)=' > "$STUB_LOG/env.` + name + `"
 code=0; if [ -f "$STUB_LOG/exit.` + name + `" ]; then code=$(cat "$STUB_LOG/exit.` + name + `"); fi
 for a in "$@"; do
   if [ "$a" = "--version" ]; then
@@ -263,6 +265,73 @@ func TestDumpEmitsRawGlobals(t *testing.T) {
 	}
 }
 
+// TestDumpLockWaitTimeout: a positive lock_wait_timeout passes both
+// --lock-wait-timeout and PGOPTIONS lock_timeout (never statement_timeout),
+// preserves existing PGOPTIONS, while 0s omits both.
+func TestDumpLockWaitTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		timeout   string
+		presetEnv string
+		wantArg   bool
+		wantPGOpt string
+	}{
+		{name: "positive", timeout: "1m", wantArg: true, wantPGOpt: "PGOPTIONS=-c lock_timeout=60000"},
+		{name: "preserves existing PGOPTIONS", timeout: "1m", presetEnv: "-c work_mem=64MB", wantArg: true, wantPGOpt: "PGOPTIONS=-c work_mem=64MB -c lock_timeout=60000"},
+		{name: "disabled", timeout: "0s", wantArg: false, wantPGOpt: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PGOPTIONS", "")
+			if err := os.Unsetenv("PGOPTIONS"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.presetEnv != "" {
+				t.Setenv("PGOPTIONS", tc.presetEnv)
+			}
+			stubs(t, "pg_dump", "pg_dumpall", "psql", "pg_restore")
+			stubSet(t, "out.pg_dumpall", globalsDump)
+			raw, err := json.Marshal(map[string]any{
+				"address": listener(t), "username": "app",
+				"password":          map[string]any{"file": passwordFile(t)},
+				"client_dirs":       []string{filepath.Join(t.TempDir(), "postgresql18")},
+				"role_hashes":       false,
+				"connect_attempts":  2,
+				"connect_interval":  "20ms",
+				"lock_wait_timeout": tc.timeout,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := build(t, string(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			if err := s.Dump(context.Background(), &buf); err != nil {
+				t.Fatal(err)
+			}
+			argv := strings.Join(strings.Split(strings.TrimSpace(stubLog(t, "argv.pg_dumpall")), "\n"), " ")
+			env := stubLog(t, "env.pg_dumpall")
+			if got := strings.Contains(argv, "--lock-wait-timeout=60000"); got != tc.wantArg {
+				t.Fatalf("argv = %q: has --lock-wait-timeout=60000 is %t, want %t", argv, got, tc.wantArg)
+			}
+			if !tc.wantArg && strings.Contains(argv, "--lock-wait-timeout") {
+				t.Fatalf("argv = %q: want no --lock-wait-timeout when disabled", argv)
+			}
+			if tc.wantPGOpt != "" {
+				if !strings.Contains(env, tc.wantPGOpt) {
+					t.Fatalf("env = %q: want %q", env, tc.wantPGOpt)
+				}
+			} else if strings.Contains(env, "PGOPTIONS=") {
+				t.Fatalf("env = %q: want no PGOPTIONS when disabled", env)
+			}
+			if strings.Contains(env, "statement_timeout") {
+				t.Fatalf("env = %q: must not set statement_timeout", env)
+			}
+		})
+	}
+}
+
 // TestCheckSelectsTheServersExactMajor: the same suite selection a dump makes
 // happens at preflight, and a server major no local suite holds is permanent.
 func TestCheckSelectsTheServersExactMajor(t *testing.T) {
@@ -299,6 +368,7 @@ func TestCheckRefusals(t *testing.T) {
 			"password":    map[string]any{"file": passwordFile(t)},
 			"client_dirs": []string{dir}, "role_hashes": false,
 			"connect_attempts": 2, "connect_interval": "20ms",
+			"lock_wait_timeout": "1m",
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -379,6 +449,7 @@ func slowConfig(t *testing.T, addr string) string {
 		"password":    map[string]any{"file": passwordFile(t)},
 		"client_dirs": []string{filepath.Join(t.TempDir(), "postgresql18")},
 		"role_hashes": false, "connect_attempts": 20, "connect_interval": "200ms",
+		"lock_wait_timeout": "1m",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -605,6 +676,7 @@ func TestNewRejectsBadConfig(t *testing.T) {
 			"password":    map[string]any{"file": "/p"},
 			"client_dirs": []string{"/nonexistent/postgresql18"}, "role_hashes": false,
 			"connect_attempts": 1, "connect_interval": "1s",
+			"lock_wait_timeout": "1m",
 		}
 		mutate(m)
 		raw, err := json.Marshal(m)
@@ -614,12 +686,13 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		return string(raw)
 	}
 	for name, mutate := range map[string]func(map[string]any){
-		"address without a port": func(m map[string]any) { m["address"] = "no-port" },
-		"empty username":         func(m map[string]any) { m["username"] = "" },
-		"empty password file":    func(m map[string]any) { m["password"] = map[string]any{"file": ""} },
-		"no client dirs":         func(m map[string]any) { m["client_dirs"] = []string{} },
-		"zero connect attempts":  func(m map[string]any) { m["connect_attempts"] = 0 },
-		"zero connect interval":  func(m map[string]any) { m["connect_interval"] = "0s" },
+		"address without a port":     func(m map[string]any) { m["address"] = "no-port" },
+		"empty username":             func(m map[string]any) { m["username"] = "" },
+		"empty password file":        func(m map[string]any) { m["password"] = map[string]any{"file": ""} },
+		"no client dirs":             func(m map[string]any) { m["client_dirs"] = []string{} },
+		"zero connect attempts":      func(m map[string]any) { m["connect_attempts"] = 0 },
+		"zero connect interval":      func(m map[string]any) { m["connect_interval"] = "0s" },
+		"negative lock wait timeout": func(m map[string]any) { m["lock_wait_timeout"] = "-1s" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := build(t, base(mutate)); err == nil {

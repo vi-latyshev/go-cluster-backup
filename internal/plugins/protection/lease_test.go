@@ -1,6 +1,7 @@
 package protection
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,11 +10,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/catalog"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/catalog/catalogtest"
 	pluginerrors "github.com/vi-latyshev/go-cluster-backup/internal/plugins/errors"
+	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/execution"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/inventory"
 	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/model"
 )
@@ -262,7 +265,7 @@ func TestLiveHolderIsNeverTakenOver(t *testing.T) {
 		inner := catalogtest.NewLeaser()
 		inner.Hold("live-run", model.RunKindManual, "infrastructure", "backup-abc", "uid-1", time.Now().Add(-time.Hour))
 		terminated, definitive, provable := testLease(plainCatalog{inner: inner}, nil).
-			holderTerminated(context.Background(), catalog.Lease{Holder: "live-run"})
+			holderTerminated(context.Background(), retryOpts(), catalog.Lease{Holder: "live-run"})
 		if terminated || definitive || provable {
 			t.Fatalf("holderTerminated = (%v, %v, %v)", terminated, definitive, provable)
 		}
@@ -1006,4 +1009,763 @@ func TestR2_M7_BrokenMarkerInvalidationGuards(t *testing.T) {
 	if unc := cat.Uncertainty(); unc == nil || unc.Digest != "d1" {
 		t.Fatalf("a failed invalidation changed the record: %+v", unc)
 	}
+}
+
+func retryOpts() execution.Options {
+	return execution.Options{
+		Attempts:     3,
+		Initial:      50 * time.Millisecond,
+		Max:          200 * time.Millisecond,
+		Unclassified: pluginerrors.ClassTransient,
+	}
+}
+
+type hookCatalog struct {
+	*scripted
+	acquireFn func(context.Context, catalog.LeaseRequest) (catalog.Lease, error)
+	holderFn  func(context.Context, catalog.Lease) (bool, bool, error)
+	markFn    func(context.Context, catalog.Lease) error
+	clearFn   func(context.Context, catalog.Lease) error
+	obsFn     func(context.Context, catalog.Lease, string) error
+	relFn     func(context.Context, catalog.Lease) error
+}
+
+func (h *hookCatalog) Acquire(ctx context.Context, req catalog.LeaseRequest) (catalog.Lease, error) {
+	if h.acquireFn != nil {
+		return h.acquireFn(ctx, req)
+	}
+	return h.scripted.Acquire(ctx, req)
+}
+
+func (h *hookCatalog) HolderState(ctx context.Context, lease catalog.Lease) (bool, bool, error) {
+	if h.holderFn != nil {
+		return h.holderFn(ctx, lease)
+	}
+	return h.scripted.HolderState(ctx, lease)
+}
+
+func (h *hookCatalog) MarkUncertainty(ctx context.Context, lease catalog.Lease) error {
+	h.marks++
+	if h.markFn != nil {
+		return h.markFn(ctx, lease)
+	}
+	return h.Leaser.MarkUncertainty(ctx, lease)
+}
+
+func (h *hookCatalog) ClearUncertainty(ctx context.Context, lease catalog.Lease) error {
+	h.clears++
+	if h.clearFn != nil {
+		return h.clearFn(ctx, lease)
+	}
+	return h.Leaser.ClearUncertainty(ctx, lease)
+}
+
+func (h *hookCatalog) ObserveUncertainty(ctx context.Context, lease catalog.Lease, digest string) error {
+	h.observes++
+	if h.obsFn != nil {
+		return h.obsFn(ctx, lease, digest)
+	}
+	return h.Leaser.ObserveUncertainty(ctx, lease, digest)
+}
+
+func (h *hookCatalog) Release(ctx context.Context, lease catalog.Lease) error {
+	h.releases++
+	h.releaseCtx = ctx
+	if h.relFn != nil {
+		return h.relFn(ctx, lease)
+	}
+	return h.Leaser.Release(ctx, lease)
+}
+
+// TestRemoveOwnPendingRetriesConflictWithinReserveDeadline proves a 50ms
+// transient 409 conflict retries inside a 30s ctx deadline (== PendingRemovalBound()).
+func TestRemoveOwnPendingRetriesConflictWithinReserveDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cat := &hookCatalog{scripted: &scripted{}}
+		cat.WriteBound = 30 * time.Second
+		cat.SetUncertainty(&catalog.Uncertainty{RunIDs: []string{"dead"}, Digest: "d1", Since: time.Now().UTC()})
+		l := testLease(cat, func(o *LeaseOptions) { o.Retry = retryOpts() })
+		if _, _, err := l.Acquire(context.Background(), model.RunKindScheduled, "run-1"); err != nil {
+			t.Fatal(err)
+		}
+		l.claim.Uncertainty.RunIDs = append(l.claim.Uncertainty.RunIDs, "run-1")
+
+		calls := 0
+		cat.markFn = func(ctx context.Context, lease catalog.Lease) error {
+			calls++
+			if calls == 1 {
+				return pluginerrors.Transient(errors.New("409 conflict"))
+			}
+			return cat.Leaser.MarkUncertainty(ctx, lease)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), l.PendingRemovalBound())
+		defer cancel()
+		start := time.Now()
+		if err := l.RemoveOwnPending(ctx); err != nil {
+			t.Fatalf("RemoveOwnPending = %v, want retry success", err)
+		}
+		if calls != 2 || time.Since(start) != 50*time.Millisecond {
+			t.Fatalf("calls=%d elapsed=%s, want 2 calls after 50ms", calls, time.Since(start))
+		}
+	})
+}
+
+// TestAcquireNotFoundShortCircuits proves ClassNotFound stops in 1 call with 0
+// wait on both scheduled and manual Acquire.
+func TestAcquireNotFoundShortCircuits(t *testing.T) {
+	for _, kind := range []model.RunKind{model.RunKindScheduled, model.RunKindManual} {
+		t.Run(string(kind), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				cat := &scripted{acquireErr: func(catalog.LeaseRequest) error {
+					calls++
+					return pluginerrors.NotFound(errors.New("catalog configmap missing"))
+				}}
+				l := testLease(cat, func(o *LeaseOptions) {
+					o.Wait = 10 * time.Second
+					o.Poll = time.Second
+					o.Retry = retryOpts()
+				})
+				start := time.Now()
+				_, _, err := l.Acquire(context.Background(), kind, "run-1")
+				if class, _ := pluginerrors.ClassOf(err); class != pluginerrors.ClassNotFound {
+					t.Fatalf("err = %v, want ClassNotFound", err)
+				}
+				if calls != 1 || time.Since(start) != 0 {
+					t.Fatalf("calls=%d elapsed=%s, want 1 call with 0 wait", calls, time.Since(start))
+				}
+			})
+		})
+	}
+}
+
+// TestAcquireManualRetrySemantics covers live ErrLeaseHeld, transient retry,
+// permanent/unsupported stops, takeover transient retry without stale token,
+// and raced takeover ErrLeaseHeld / ErrUnsupported.
+func TestAcquireManualRetrySemantics(t *testing.T) {
+	t.Run("live ErrLeaseHeld single call under unclassified transient", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			cat := &scripted{acquireErr: func(catalog.LeaseRequest) error {
+				calls++
+				return nil
+			}}
+			cat.Hold("live-run", model.RunKindScheduled, "ns", "pod", "uid", time.Now())
+			cat.SetTerminated(false, false)
+			l := testLease(cat, func(o *LeaseOptions) {
+				o.Wait = 30 * time.Second
+				o.Retry = retryOpts()
+			})
+			start := time.Now()
+			_, held, err := l.Acquire(context.Background(), model.RunKindManual, "run-1")
+			if !errors.Is(err, catalog.ErrLeaseHeld) || held.Holder != "live-run" {
+				t.Fatalf("Acquire = (%+v, %v), want ErrLeaseHeld for live-run", held, err)
+			}
+			if calls != 1 || time.Since(start) != 0 {
+				t.Fatalf("calls=%d elapsed=%s, want 1 call with 0 wait", calls, time.Since(start))
+			}
+		})
+	})
+
+	t.Run("retries transient error without waiting lease_wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			cat := &scripted{acquireErr: func(catalog.LeaseRequest) error {
+				calls++
+				if calls == 1 {
+					return pluginerrors.Transient(errors.New("temporary blip"))
+				}
+				return nil
+			}}
+			l := testLease(cat, func(o *LeaseOptions) {
+				o.Wait = 30 * time.Second
+				o.Retry = retryOpts()
+			})
+			start := time.Now()
+			if _, _, err := l.Acquire(context.Background(), model.RunKindManual, "run-1"); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 2 || time.Since(start) != 50*time.Millisecond {
+				t.Fatalf("calls=%d elapsed=%s, want 2 calls after 50ms", calls, time.Since(start))
+			}
+		})
+	})
+
+	t.Run("stops on permanent and unsupported", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			cat := &scripted{acquireErr: func(catalog.LeaseRequest) error {
+				calls++
+				return pluginerrors.Permanent(errors.New("forbidden"))
+			}}
+			l := testLease(cat, func(o *LeaseOptions) { o.Retry = retryOpts() })
+			if _, _, err := l.Acquire(context.Background(), model.RunKindManual, "run-1"); err == nil {
+				t.Fatal("want permanent error")
+			}
+			if calls != 1 {
+				t.Fatalf("calls=%d, want 1", calls)
+			}
+
+			calls = 0
+			ucat := &scripted{acquireErr: func(catalog.LeaseRequest) error {
+				calls++
+				return fmt.Errorf("no lease: %w", errors.ErrUnsupported)
+			}}
+			lu := testLease(ucat, func(o *LeaseOptions) { o.Retry = retryOpts() })
+			if _, _, err := lu.Acquire(context.Background(), model.RunKindManual, "run-1"); err == nil {
+				t.Fatal("want unsupported error")
+			}
+			if calls != 1 {
+				t.Fatalf("unsupported calls=%d, want 1", calls)
+			}
+		})
+	})
+
+	t.Run("retries transient takeover without leaking stale token", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var tokens []string
+			failedOnce := false
+			cat := &scripted{acquireErr: func(req catalog.LeaseRequest) error {
+				tokens = append(tokens, req.TakeoverToken)
+				if req.TakeoverToken != "" && !failedOnce {
+					failedOnce = true
+					return pluginerrors.Transient(errors.New("409 conflict"))
+				}
+				return nil
+			}}
+			cat.Hold("dead-run", model.RunKindManual, "ns", "pod", "uid", time.Now().Add(-2*time.Hour))
+			cat.SetTerminated(true, false)
+			l := testLease(cat, func(o *LeaseOptions) { o.Retry = retryOpts() })
+			if _, _, err := l.Acquire(context.Background(), model.RunKindManual, "run-1"); err != nil {
+				t.Fatal(err)
+			}
+			if len(tokens) != 4 || tokens[0] != "" || tokens[1] == "" || tokens[2] != "" || tokens[3] == "" {
+				t.Fatalf("tokens = %q, want [\"\" tok \"\" tok]", tokens)
+			}
+		})
+	})
+
+	t.Run("stops on raced ErrLeaseHeld takeover", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			cat := &scripted{acquireErr: func(req catalog.LeaseRequest) error {
+				calls++
+				if req.TakeoverToken != "" {
+					return catalog.ErrLeaseHeld
+				}
+				return nil
+			}}
+			cat.Hold("dead-run", model.RunKindManual, "ns", "pod", "uid", time.Now().Add(-2*time.Hour))
+			cat.SetTerminated(true, false)
+			l := testLease(cat, func(o *LeaseOptions) { o.Retry = retryOpts() })
+			if _, _, err := l.Acquire(context.Background(), model.RunKindManual, "run-1"); !errors.Is(err, catalog.ErrLeaseHeld) {
+				t.Fatalf("err = %v, want ErrLeaseHeld", err)
+			}
+			if calls != 2 {
+				t.Fatalf("calls=%d, want 2 (initial + raced takeover)", calls)
+			}
+		})
+	})
+
+	t.Run("stops on ErrUnsupported takeover", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			cat := &scripted{acquireErr: func(req catalog.LeaseRequest) error {
+				calls++
+				if req.TakeoverToken != "" {
+					return errors.ErrUnsupported
+				}
+				return nil
+			}}
+			cat.Hold("dead-run", model.RunKindManual, "ns", "pod", "uid", time.Now().Add(-2*time.Hour))
+			cat.SetTerminated(true, false)
+			l := testLease(cat, func(o *LeaseOptions) { o.Retry = retryOpts() })
+			if _, _, err := l.Acquire(context.Background(), model.RunKindManual, "run-1"); err == nil {
+				t.Fatal("want unsupported error")
+			}
+			if calls != 2 {
+				t.Fatalf("calls=%d, want 2", calls)
+			}
+		})
+	})
+}
+
+// TestHolderTerminatedRetriesAndShortCircuits proves transient HolderState
+// errors retry while ErrUnsupported short-circuits on call 1.
+func TestHolderTerminatedRetriesAndShortCircuits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		cat := &hookCatalog{scripted: &scripted{}}
+		cat.holderFn = func(context.Context, catalog.Lease) (bool, bool, error) {
+			calls++
+			if calls == 1 {
+				return false, false, pluginerrors.Transient(errors.New("apiserver timeout"))
+			}
+			return true, true, nil
+		}
+		l := testLease(cat, func(o *LeaseOptions) { o.Retry = retryOpts() })
+		term, def, prov := l.holderTerminated(context.Background(), l.o.Retry, catalog.Lease{Holder: "dead"})
+		if !term || !def || !prov || calls != 2 {
+			t.Fatalf("holderTerminated = (%v,%v,%v) calls=%d", term, def, prov, calls)
+		}
+
+		calls = 0
+		cat.holderFn = func(context.Context, catalog.Lease) (bool, bool, error) {
+			calls++
+			return false, false, errors.ErrUnsupported
+		}
+		term, def, prov = l.holderTerminated(context.Background(), l.o.Retry, catalog.Lease{Holder: "dead"})
+		if term || def || prov || calls != 1 {
+			t.Fatalf("unsupported holderTerminated = (%v,%v,%v) calls=%d", term, def, prov, calls)
+		}
+	})
+}
+
+// TestDurableWriteRetriesAndPanicRecovery covers transient retry + success and
+// SafeCall panic recovery across all 6 CAS writes and invalidateBrokenObservation.
+func TestDurableWriteRetriesAndPanicRecovery(t *testing.T) {
+	newAcquired := func(t *testing.T, unc *catalog.Uncertainty) (*hookCatalog, *Lease) {
+		t.Helper()
+		cat := &hookCatalog{scripted: &scripted{}}
+		if unc != nil {
+			cat.SetUncertainty(unc)
+		}
+		l := testLease(cat, func(o *LeaseOptions) { o.Retry = retryOpts() })
+		if _, _, err := l.Acquire(context.Background(), model.RunKindScheduled, "run-1"); err != nil {
+			t.Fatal(err)
+		}
+		return cat, l
+	}
+
+	t.Run("MarkUncertainty retry and panic", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cat, l := newAcquired(t, nil)
+			calls := 0
+			cat.markFn = func(ctx context.Context, lease catalog.Lease) error {
+				calls++
+				if calls == 1 {
+					return pluginerrors.Transient(errors.New("409"))
+				}
+				return cat.Leaser.MarkUncertainty(ctx, lease)
+			}
+			if err := l.MarkUncertainty(context.Background()); err != nil || calls != 2 {
+				t.Fatalf("err=%v calls=%d", err, calls)
+			}
+			cat.markFn = func(context.Context, catalog.Lease) error { panic("boom") }
+			if err := l.MarkUncertainty(context.Background()); err == nil || !strings.Contains(err.Error(), "panic") {
+				t.Fatalf("err=%v, want recovered panic", err)
+			}
+		})
+	})
+
+	t.Run("ClearUncertainty retry and panic", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cat, l := newAcquired(t, &catalog.Uncertainty{RunIDs: []string{"run-1"}})
+			calls := 0
+			cat.clearFn = func(ctx context.Context, lease catalog.Lease) error {
+				calls++
+				if calls == 1 {
+					return pluginerrors.Transient(errors.New("409"))
+				}
+				return cat.Leaser.ClearUncertainty(ctx, lease)
+			}
+			if err := l.ClearUncertainty(context.Background()); err != nil || calls != 2 {
+				t.Fatalf("err=%v calls=%d", err, calls)
+			}
+			cat.clearFn = func(context.Context, catalog.Lease) error { panic("boom") }
+			if err := l.ClearUncertainty(context.Background()); err == nil || !strings.Contains(err.Error(), "panic") {
+				t.Fatalf("err=%v, want recovered panic", err)
+			}
+		})
+	})
+
+	t.Run("BeginObservation retry and panic", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cat, l := newAcquired(t, &catalog.Uncertainty{RunIDs: []string{"dead"}})
+			calls := 0
+			cat.obsFn = func(ctx context.Context, lease catalog.Lease, digest string) error {
+				calls++
+				if calls == 1 {
+					return pluginerrors.Transient(errors.New("409"))
+				}
+				return cat.Leaser.ObserveUncertainty(ctx, lease, digest)
+			}
+			if err := l.BeginObservation(context.Background()); err != nil || calls != 2 {
+				t.Fatalf("err=%v calls=%d", err, calls)
+			}
+			cat.obsFn = func(context.Context, catalog.Lease, string) error { panic("boom") }
+			if err := l.BeginObservation(context.Background()); err == nil || !strings.Contains(err.Error(), "panic") {
+				t.Fatalf("err=%v, want recovered panic", err)
+			}
+		})
+	})
+
+	t.Run("observeWriterUncertainty retry and panic", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cat, l := newAcquired(t, &catalog.Uncertainty{RunIDs: []string{"dead"}})
+			calls := 0
+			cat.obsFn = func(ctx context.Context, lease catalog.Lease, digest string) error {
+				calls++
+				if calls == 1 {
+					return pluginerrors.Transient(errors.New("409"))
+				}
+				return cat.Leaser.ObserveUncertainty(ctx, lease, digest)
+			}
+			if err := l.observeWriterUncertainty(context.Background(), "d1"); err != nil || calls != 2 {
+				t.Fatalf("err=%v calls=%d", err, calls)
+			}
+			cat.obsFn = func(context.Context, catalog.Lease, string) error { panic("boom") }
+			if err := l.observeWriterUncertainty(context.Background(), "d2"); err == nil || !strings.Contains(err.Error(), "panic") {
+				t.Fatalf("err=%v, want recovered panic", err)
+			}
+		})
+	})
+
+	t.Run("RemoveOwnPending panic", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cat, l := newAcquired(t, &catalog.Uncertainty{RunIDs: []string{"dead"}})
+			l.claim.Uncertainty.RunIDs = append(l.claim.Uncertainty.RunIDs, "run-1")
+			cat.markFn = func(context.Context, catalog.Lease) error { panic("boom") }
+			if err := l.RemoveOwnPending(context.Background()); err == nil || !strings.Contains(err.Error(), "panic") {
+				t.Fatalf("err=%v, want recovered panic", err)
+			}
+		})
+	})
+
+	t.Run("Release retry, panic, and invalidateBrokenObservation panic", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cat, l := newAcquired(t, &catalog.Uncertainty{RunIDs: []string{"dead"}, Digest: "d1"})
+			calls := 0
+			cat.relFn = func(ctx context.Context, lease catalog.Lease) error {
+				calls++
+				if calls == 1 {
+					return pluginerrors.Transient(errors.New("409"))
+				}
+				return cat.Leaser.Release(ctx, lease)
+			}
+			if err := l.Release(context.Background()); err != nil || calls != 2 {
+				t.Fatalf("err=%v calls=%d", err, calls)
+			}
+
+			cat2, l2 := newAcquired(t, &catalog.Uncertainty{RunIDs: []string{"dead"}, Digest: "d1"})
+			l2.observationBroken = true
+			cat2.obsFn = func(context.Context, catalog.Lease, string) error { panic("obs boom") }
+			cat2.relFn = func(context.Context, catalog.Lease) error { panic("rel boom") }
+			if err := l2.Release(context.Background()); err == nil || !strings.Contains(err.Error(), "rel boom") {
+				t.Fatalf("err=%v, want recovered release panic", err)
+			}
+		})
+	})
+}
+
+// TestAcquireScheduledCancelsWhilePolling proves cancellation during the Poll
+// wait returns context.Canceled immediately.
+func TestAcquireScheduledCancelsWhilePolling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cat := &scripted{}
+		cat.Hold("live-run", model.RunKindManual, "ns", "pod", "uid", time.Now())
+		l := testLease(cat, func(o *LeaseOptions) {
+			o.Wait = time.Hour
+			o.Poll = 10 * time.Second
+		})
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := l.Acquire(ctx, model.RunKindScheduled, "run-1")
+			done <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
+}
+
+// TestReleaseCanceledKeepsClaimForCleanupRetry proves a canceled Release leaves
+// l.held true so a subsequent cleanup Release drops the claim, without
+// re-invalidating an already invalidated observation.
+func TestReleaseCanceledKeepsClaimForCleanupRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cat := &hookCatalog{scripted: &scripted{}}
+		cat.SetUncertainty(&catalog.Uncertainty{RunIDs: []string{"dead"}, Digest: "d1"})
+		l := testLease(cat, func(o *LeaseOptions) { o.Retry = retryOpts() })
+		if _, _, err := l.Acquire(context.Background(), model.RunKindScheduled, "run-1"); err != nil {
+			t.Fatal(err)
+		}
+		l.observationBroken = true
+
+		outer, cancel := context.WithCancel(context.Background())
+		relCalls := 0
+		cat.relFn = func(ctx context.Context, lease catalog.Lease) error {
+			relCalls++
+			if relCalls == 1 {
+				return pluginerrors.Transient(errors.New("409 conflict"))
+			}
+			return cat.Leaser.Release(ctx, lease)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- l.Release(outer)
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Release = %v, want context.Canceled", err)
+		}
+		if _, held := l.Claim(); !held {
+			t.Fatal("canceled Release cleared l.held")
+		}
+		if l.observationBroken {
+			t.Fatal("successful invalidation did not clear observationBroken")
+		}
+		if cat.observes != 1 {
+			t.Fatalf("observes = %d, want 1", cat.observes)
+		}
+
+		if err := l.Release(context.Background()); err != nil {
+			t.Fatalf("cleanup Release = %v", err)
+		}
+		if _, held := l.Claim(); held {
+			t.Fatal("cleanup Release left l.held true")
+		}
+		if _, ok := cat.Held(); ok {
+			t.Fatal("cleanup Release left the catalog claim held")
+		}
+		if cat.observes != 1 {
+			t.Fatalf("cleanup Release re-invalidated observation: observes = %d, want 1", cat.observes)
+		}
+	})
+}
+
+// TestAcquireScheduledSingleHolderStatePerPollAndHonorsWait proves scheduled
+// Acquire makes one HolderState call per poll tick, honors Wait without
+// overshooting, and acquires promptly once the holder releases.
+func TestAcquireScheduledSingleHolderStatePerPollAndHonorsWait(t *testing.T) {
+	t.Run("one check per poll and exact Wait bound", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cat := &hookCatalog{scripted: &scripted{}}
+			cat.Hold("live-run", model.RunKindManual, "ns", "pod", "uid", time.Now())
+			holderCalls := 0
+			cat.holderFn = func(context.Context, catalog.Lease) (bool, bool, error) {
+				holderCalls++
+				return false, false, pluginerrors.Transient(errors.New("apiserver timeout"))
+			}
+			l := testLease(cat, func(o *LeaseOptions) {
+				o.Wait = 250 * time.Millisecond
+				o.Poll = 100 * time.Millisecond
+				o.Retry = retryOpts()
+			})
+			start := time.Now()
+			_, held, err := l.Acquire(context.Background(), model.RunKindScheduled, "run-1")
+			elapsed := time.Since(start)
+			if !errors.Is(err, catalog.ErrLeaseHeld) || held.Holder != "live-run" {
+				t.Fatalf("Acquire = (%+v, %v), want ErrLeaseHeld for live-run", held, err)
+			}
+			if holderCalls != 3 {
+				t.Fatalf("holderCalls = %d, want 3 (1 per poll at 0, 100, 200ms)", holderCalls)
+			}
+			if elapsed != 250*time.Millisecond {
+				t.Fatalf("elapsed = %s, want 250ms without overshoot", elapsed)
+			}
+		})
+	})
+
+	t.Run("acquires promptly when holder releases", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cat := &hookCatalog{scripted: &scripted{}}
+			heldClaim, err := cat.Leaser.Acquire(context.Background(), catalog.LeaseRequest{Holder: "live-run", Kind: model.RunKindManual})
+			if err != nil {
+				t.Fatal(err)
+			}
+			holderCalls := 0
+			cat.holderFn = func(context.Context, catalog.Lease) (bool, bool, error) {
+				holderCalls++
+				return false, false, pluginerrors.Transient(errors.New("apiserver timeout"))
+			}
+			l := testLease(cat, func(o *LeaseOptions) {
+				o.Wait = 500 * time.Millisecond
+				o.Poll = 100 * time.Millisecond
+				o.Retry = retryOpts()
+			})
+			go func() {
+				time.Sleep(150 * time.Millisecond)
+				_ = cat.Leaser.Release(context.Background(), heldClaim)
+			}()
+			start := time.Now()
+			claim, _, err := l.Acquire(context.Background(), model.RunKindScheduled, "run-1")
+			elapsed := time.Since(start)
+			if err != nil || claim == nil || claim.Holder != "run-1" {
+				t.Fatalf("Acquire = (%+v, %v), want run-1", claim, err)
+			}
+			if holderCalls != 2 || elapsed != 200*time.Millisecond {
+				t.Fatalf("holderCalls=%d elapsed=%s, want 2 calls and 200ms", holderCalls, elapsed)
+			}
+		})
+	})
+}
+
+// TestAcquireManualCancelDuringHolderState proves canceling ctx during manual
+// HolderState retries returns context.Canceled with an empty held claim and
+// without emitting a "counts as alive" warning.
+func TestAcquireManualCancelDuringHolderState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		cat := &hookCatalog{scripted: &scripted{}}
+		cat.Hold("dead-run", model.RunKindManual, "ns", "pod", "uid", time.Now().Add(-2*time.Hour))
+		calls := 0
+		cat.holderFn = func(context.Context, catalog.Lease) (bool, bool, error) {
+			calls++
+			return false, false, pluginerrors.Transient(errors.New("apiserver timeout"))
+		}
+		l := testLease(cat, func(o *LeaseOptions) {
+			o.Retry = retryOpts()
+			o.Log = slog.New(slog.NewTextHandler(&buf, nil))
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		type result struct {
+			held catalog.Lease
+			err  error
+		}
+		done := make(chan result, 1)
+		go func() {
+			_, held, err := l.Acquire(ctx, model.RunKindManual, "run-1")
+			done <- result{held: held, err: err}
+		}()
+		synctest.Wait()
+		cancel()
+		res := <-done
+		if !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", res.err)
+		}
+		if res.held != (catalog.Lease{}) {
+			t.Fatalf("held = %+v, want empty lease", res.held)
+		}
+		if calls != 1 {
+			t.Fatalf("holder calls = %d, want 1", calls)
+		}
+		if strings.Contains(buf.String(), "the holder counts as alive") {
+			t.Fatalf("unexpected alive warning on canceled ctx: %s", buf.String())
+		}
+	})
+}
+
+// TestAcquireScheduledRacedTakeoverAndUnsupported proves scheduled takeover
+// keeps the raced winner on ErrLeaseHeld and exits immediately on
+// ErrUnsupported.
+func TestAcquireScheduledRacedTakeoverAndUnsupported(t *testing.T) {
+	t.Run("raced takeover returns winner holder", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cat := &hookCatalog{scripted: &scripted{}}
+			cat.Hold("dead-run", model.RunKindScheduled, "ns", "pod", "uid", time.Now())
+			cat.SetTerminated(true, true)
+			cat.acquireFn = func(ctx context.Context, req catalog.LeaseRequest) (catalog.Lease, error) {
+				if req.TakeoverToken != "" {
+					return catalog.Lease{Holder: "winner-run", Token: "tok-winner"}, catalog.ErrLeaseHeld
+				}
+				return cat.Leaser.Acquire(ctx, req)
+			}
+			l := testLease(cat, func(o *LeaseOptions) {
+				o.Wait = 0
+				o.Poll = time.Second
+			})
+			_, held, err := l.Acquire(context.Background(), model.RunKindScheduled, "run-1")
+			if !errors.Is(err, catalog.ErrLeaseHeld) || held.Holder != "winner-run" {
+				t.Fatalf("Acquire = (%+v, %v), want ErrLeaseHeld for winner-run", held, err)
+			}
+		})
+	})
+
+	t.Run("unsupported takeover exits immediately", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cat := &hookCatalog{scripted: &scripted{}}
+			cat.Hold("dead-run", model.RunKindScheduled, "ns", "pod", "uid", time.Now())
+			cat.SetTerminated(true, true)
+			calls := 0
+			cat.acquireFn = func(ctx context.Context, req catalog.LeaseRequest) (catalog.Lease, error) {
+				calls++
+				if req.TakeoverToken != "" {
+					return catalog.Lease{}, errors.ErrUnsupported
+				}
+				return cat.Leaser.Acquire(ctx, req)
+			}
+			l := testLease(cat, func(o *LeaseOptions) {
+				o.Wait = time.Hour
+				o.Poll = time.Second
+			})
+			start := time.Now()
+			claim, _, err := l.Acquire(context.Background(), model.RunKindScheduled, "run-1")
+			if claim != nil || err != nil {
+				t.Fatalf("Acquire = (%+v, %v), want (nil, nil)", claim, err)
+			}
+			if calls != 2 || time.Since(start) != 0 {
+				t.Fatalf("calls=%d elapsed=%s, want 2 calls and 0 wait", calls, time.Since(start))
+			}
+		})
+	})
+}
+
+// TestAcquireManualCommittedClaimSurvivesConcurrentCancel proves a durably
+// committed manual lease is returned and recorded on l even when ctx cancels
+// right before Catalog.Acquire returns (claim, nil), so Release drops it.
+func TestAcquireManualCommittedClaimSurvivesConcurrentCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cat := &hookCatalog{scripted: &scripted{}}
+		cat.acquireFn = func(ctx context.Context, req catalog.LeaseRequest) (catalog.Lease, error) {
+			claim, err := cat.Leaser.Acquire(ctx, req)
+			if err == nil {
+				cancel()
+			}
+			return claim, err
+		}
+		l := testLease(cat, func(o *LeaseOptions) { o.Retry = retryOpts() })
+		claim, held, err := l.Acquire(ctx, model.RunKindManual, "run-1")
+		if err != nil {
+			t.Fatalf("Acquire = (%+v, %+v, %v), want committed claim with nil error", claim, held, err)
+		}
+		if claim == nil || claim.Holder != "run-1" {
+			t.Fatalf("claim = %+v, want run-1", claim)
+		}
+		got, ok := l.Claim()
+		if !ok || got.Token != claim.Token {
+			t.Fatalf("Claim() = (%+v, %v), want token %q", got, ok, claim.Token)
+		}
+		if err := l.Release(context.Background()); err != nil {
+			t.Fatalf("Release = %v", err)
+		}
+		if _, ok := l.Claim(); ok {
+			t.Fatal("Release left l.held true")
+		}
+		if _, ok := cat.Held(); ok {
+			t.Fatal("Release left the catalog claim held")
+		}
+	})
+}
+
+// TestAttemptWriteUnsupportedShortCircuits proves attemptWrite stops after 1
+// call on errors.ErrUnsupported even under Unclassified: ClassTransient, while
+// preserving errors.Is(err, errors.ErrUnsupported).
+func TestAttemptWriteUnsupportedShortCircuits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cat := &hookCatalog{scripted: &scripted{}}
+		l := testLease(cat, func(o *LeaseOptions) { o.Retry = retryOpts() })
+		if _, _, err := l.Acquire(context.Background(), model.RunKindScheduled, "run-1"); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		cat.markFn = func(context.Context, catalog.Lease) error {
+			calls++
+			return errors.ErrUnsupported
+		}
+		start := time.Now()
+		err := l.MarkUncertainty(context.Background())
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("MarkUncertainty = %v, want errors.ErrUnsupported", err)
+		}
+		if calls != 1 || time.Since(start) != 0 {
+			t.Fatalf("calls=%d elapsed=%s, want 1 call with 0 wait", calls, time.Since(start))
+		}
+	})
 }

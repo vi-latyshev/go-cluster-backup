@@ -53,14 +53,14 @@ func config(t *testing.T, addr string) string {
 // configDB is the single-database config of a named database.
 func configDB(t *testing.T, addr, database string) string {
 	t.Helper()
-	return fmt.Sprintf(`{"address": %q, "database": %q, "username": "app", "password": {"file": %q}, "client_dirs": [%q], "format": "custom", "compression": "none", "connect_attempts": 2, "connect_interval": "20ms", "all_databases": false, "exclude_databases": []}`,
+	return fmt.Sprintf(`{"address": %q, "database": %q, "username": "app", "password": {"file": %q}, "client_dirs": [%q], "format": "custom", "compression": "none", "connect_attempts": 2, "connect_interval": "20ms", "lock_wait_timeout": "1m", "all_databases": false, "exclude_databases": []}`,
 		addr, database, passwordFile(t), noSuiteDir(t))
 }
 
 // configFormat is the single-database config in a named dump format.
 func configFormat(t *testing.T, addr, format string) string {
 	t.Helper()
-	return fmt.Sprintf(`{"address": %q, "database": "app", "username": "app", "password": {"file": %q}, "client_dirs": [%q], "format": %q, "compression": "none", "connect_attempts": 2, "connect_interval": "20ms", "all_databases": false, "exclude_databases": []}`,
+	return fmt.Sprintf(`{"address": %q, "database": "app", "username": "app", "password": {"file": %q}, "client_dirs": [%q], "format": %q, "compression": "none", "connect_attempts": 2, "connect_interval": "20ms", "lock_wait_timeout": "1m", "all_databases": false, "exclude_databases": []}`,
 		addr, passwordFile(t), noSuiteDir(t), format)
 }
 
@@ -116,7 +116,7 @@ func stubs(t *testing.T, names ...string) {
 	for _, name := range names {
 		script := `#!/bin/sh
 printf '%s\n' "$@" > "$STUB_LOG/argv.` + name + `"
-env | grep -E '^(PGPASSWORD|PGCONNECT_TIMEOUT)=' > "$STUB_LOG/env.` + name + `"
+env | grep -E '^(PGPASSWORD|PGCONNECT_TIMEOUT|PGOPTIONS)=' > "$STUB_LOG/env.` + name + `"
 code=0; if [ -f "$STUB_LOG/exit.` + name + `" ]; then code=$(cat "$STUB_LOG/exit.` + name + `"); fi
 for a in "$@"; do
   if [ "$a" = "--version" ]; then
@@ -245,7 +245,7 @@ func configDirs(t *testing.T, addr string, compression string, dirs ...string) s
 		"password":    map[string]any{"file": passwordFile(t)},
 		"client_dirs": dirs,
 		"format":      "custom", "compression": compression,
-		"connect_attempts": 2, "connect_interval": "20ms",
+		"connect_attempts": 2, "connect_interval": "20ms", "lock_wait_timeout": "1m",
 		"all_databases": false, "exclude_databases": []string{},
 	}
 	b, err := json.Marshal(raw)
@@ -307,7 +307,7 @@ func TestDumpArgsCarryNoPassword(t *testing.T) {
 		t.Errorf("dumped %q", buf.String())
 	}
 	host, port, _ := net.SplitHostPort(addr)
-	want := []string{"-h", host, "-p", port, "-U", "app", "--no-password", "-Fc", "--compress=none", "--dbname=dbname='app'"}
+	want := []string{"-h", host, "-p", port, "-U", "app", "--no-password", "-Fc", "--compress=none", "--lock-wait-timeout=60000", "--dbname=dbname='app'"}
 	got := strings.Split(strings.TrimSpace(stubLog(t, "argv.pg_dump")), "\n")
 	if len(got) != len(want) {
 		t.Fatalf("argv = %q, want %q", got, want)
@@ -593,7 +593,7 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		m := map[string]any{
 			"address": "h:5432", "database": "app", "username": "app",
 			"password": map[string]any{"file": "/p"}, "format": "custom", "compression": "none",
-			"connect_attempts": 1, "connect_interval": "1s", "client_dirs": []string{"/nonexistent/postgresql18"},
+			"connect_attempts": 1, "connect_interval": "1s", "lock_wait_timeout": "1m", "client_dirs": []string{"/nonexistent/postgresql18"},
 			"all_databases": false, "exclude_databases": []string{},
 		}
 		mutate(m)
@@ -604,15 +604,16 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		return string(raw)
 	}
 	for name, mutate := range map[string]func(map[string]any){
-		"address without a port":  func(m map[string]any) { m["address"] = "no-port" },
-		"address with a bad port": func(m map[string]any) { m["address"] = "h:notanumber" },
-		"empty database":          func(m map[string]any) { m["database"] = "" },
-		"empty username":          func(m map[string]any) { m["username"] = "" },
-		"empty password file":     func(m map[string]any) { m["password"] = map[string]any{"file": ""} },
-		"unknown format":          func(m map[string]any) { m["format"] = "zip" },
-		"bad compression":         func(m map[string]any) { m["compression"] = "brotli:9" },
-		"zero connect attempts":   func(m map[string]any) { m["connect_attempts"] = 0 },
-		"zero connect interval":   func(m map[string]any) { m["connect_interval"] = "0s" },
+		"address without a port":     func(m map[string]any) { m["address"] = "no-port" },
+		"address with a bad port":    func(m map[string]any) { m["address"] = "h:notanumber" },
+		"empty database":             func(m map[string]any) { m["database"] = "" },
+		"empty username":             func(m map[string]any) { m["username"] = "" },
+		"empty password file":        func(m map[string]any) { m["password"] = map[string]any{"file": ""} },
+		"unknown format":             func(m map[string]any) { m["format"] = "zip" },
+		"bad compression":            func(m map[string]any) { m["compression"] = "brotli:9" },
+		"zero connect attempts":      func(m map[string]any) { m["connect_attempts"] = 0 },
+		"zero connect interval":      func(m map[string]any) { m["connect_interval"] = "0s" },
+		"negative lock wait timeout": func(m map[string]any) { m["lock_wait_timeout"] = "-1s" },
 		// Exclusions beside a single-database instance: nothing is enumerated
 		// to exclude, so the config asks for something that cannot happen.
 		"exclusions without the enumeration": func(m map[string]any) { m["exclude_databases"] = []string{"postgres"} },
@@ -952,7 +953,7 @@ func TestApplyInPlaceRefusesJobs(t *testing.T) {
 // cancellation branch is unreachable once the wait has already given up.
 func slowConfig(t *testing.T, addr string) string {
 	t.Helper()
-	return fmt.Sprintf(`{"address": %q, "database": "app", "username": "app", "password": {"file": %q}, "client_dirs": [%q], "format": "custom", "compression": "none", "connect_attempts": 20, "connect_interval": "200ms", "all_databases": false, "exclude_databases": []}`,
+	return fmt.Sprintf(`{"address": %q, "database": "app", "username": "app", "password": {"file": %q}, "client_dirs": [%q], "format": "custom", "compression": "none", "connect_attempts": 20, "connect_interval": "200ms", "lock_wait_timeout": "1m", "all_databases": false, "exclude_databases": []}`,
 		addr, passwordFile(t), noSuiteDir(t))
 }
 
@@ -1057,7 +1058,7 @@ func TestCheckCancelledDuringConnectReturnsTheContextError(t *testing.T) {
 func TestCheckFailsWithoutThePasswordFile(t *testing.T) {
 	stubs(t, "pg_dump", "pg_dumpall", "psql", "pg_restore")
 	pass := passwordFile(t)
-	cfg := fmt.Sprintf(`{"address": %q, "database": "app", "username": "app", "password": {"file": %q}, "client_dirs": [%q], "format": "custom", "compression": "none", "connect_attempts": 2, "connect_interval": "20ms", "all_databases": false, "exclude_databases": []}`,
+	cfg := fmt.Sprintf(`{"address": %q, "database": "app", "username": "app", "password": {"file": %q}, "client_dirs": [%q], "format": "custom", "compression": "none", "connect_attempts": 2, "connect_interval": "20ms", "lock_wait_timeout": "1m", "all_databases": false, "exclude_databases": []}`,
 		listener(t), pass, noSuiteDir(t))
 	s, err := build(t, cfg)
 	if err != nil {
@@ -1138,7 +1139,7 @@ func TestCheckReportsWhatItCannotRead(t *testing.T) {
 // plugin call like any other.
 func TestUnitsCancelledDuringConnectReturnsTheContextError(t *testing.T) {
 	stubs(t, "pg_dump", "pg_dumpall", "psql", "pg_restore")
-	cfg := fmt.Sprintf(`{"address": "127.0.0.1:1", "database": "app", "username": "app", "password": {"file": %q}, "client_dirs": [%q], "format": "custom", "compression": "none", "connect_attempts": 20, "connect_interval": "200ms", "all_databases": true, "exclude_databases": []}`,
+	cfg := fmt.Sprintf(`{"address": "127.0.0.1:1", "database": "app", "username": "app", "password": {"file": %q}, "client_dirs": [%q], "format": "custom", "compression": "none", "connect_attempts": 20, "connect_interval": "200ms", "lock_wait_timeout": "1m", "all_databases": true, "exclude_databases": []}`,
 		passwordFile(t), noSuiteDir(t))
 	s, err := build(t, cfg)
 	if err != nil {
@@ -1327,7 +1328,7 @@ func TestApplyRefusalsCoverTheConnectAndNamingPaths(t *testing.T) {
 	t.Run("without the password file", func(t *testing.T) {
 		stubs(t, "pg_dump", "pg_dumpall", "psql", "pg_restore")
 		pass := passwordFile(t)
-		cfg := fmt.Sprintf(`{"address": %q, "database": "app", "username": "app", "password": {"file": %q}, "client_dirs": [%q], "format": "custom", "compression": "none", "connect_attempts": 2, "connect_interval": "20ms", "all_databases": false, "exclude_databases": []}`,
+		cfg := fmt.Sprintf(`{"address": %q, "database": "app", "username": "app", "password": {"file": %q}, "client_dirs": [%q], "format": "custom", "compression": "none", "connect_attempts": 2, "connect_interval": "20ms", "lock_wait_timeout": "1m", "all_databases": false, "exclude_databases": []}`,
 			listener(t), pass, noSuiteDir(t))
 		s, err := build(t, cfg)
 		if err != nil {
@@ -1414,7 +1415,7 @@ func (w cancelFailWriter) Write([]byte) (int, error) {
 func TestDumpFailsWithoutThePasswordFile(t *testing.T) {
 	stubs(t, "pg_dump", "pg_dumpall", "psql", "pg_restore")
 	pass := passwordFile(t)
-	cfg := fmt.Sprintf(`{"address": %q, "database": "app", "username": "app", "password": {"file": %q}, "client_dirs": [%q], "format": "custom", "compression": "none", "connect_attempts": 2, "connect_interval": "20ms", "all_databases": false, "exclude_databases": []}`,
+	cfg := fmt.Sprintf(`{"address": %q, "database": "app", "username": "app", "password": {"file": %q}, "client_dirs": [%q], "format": "custom", "compression": "none", "connect_attempts": 2, "connect_interval": "20ms", "lock_wait_timeout": "1m", "all_databases": false, "exclude_databases": []}`,
 		listener(t), pass, noSuiteDir(t))
 	s, err := build(t, cfg)
 	if err != nil {
@@ -1537,4 +1538,89 @@ func TestCheckApplyOptionsMatchesApply(t *testing.T) {
 			t.Errorf("%s = %v, want a refusal naming %q", raw, err, want)
 		}
 	}
+}
+
+func configLockWait(t *testing.T, addr, lockWait string, allDatabases bool) string {
+	t.Helper()
+	raw := map[string]any{
+		"address": addr, "database": "app", "username": "app",
+		"password":          map[string]any{"file": passwordFile(t)},
+		"client_dirs":       []string{noSuiteDir(t)},
+		"format":            "custom",
+		"compression":       "none",
+		"connect_attempts":  2,
+		"connect_interval":  "20ms",
+		"lock_wait_timeout": lockWait,
+		"all_databases":     allDatabases,
+		"exclude_databases": []string{},
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestDumpLockWaitTimeout(t *testing.T) {
+	t.Run("configured", func(t *testing.T) {
+		stubs(t, "pg_dump", "pg_dumpall", "psql", "pg_restore")
+		s, err := build(t, configLockWait(t, listener(t), "1m", false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Dump(context.Background(), io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		argv := stubLog(t, "argv.pg_dump")
+		if !strings.Contains(argv, "--lock-wait-timeout=60000\n") {
+			t.Fatalf("pg_dump argv = %q, want --lock-wait-timeout=60000", argv)
+		}
+	})
+	t.Run("disabled", func(t *testing.T) {
+		stubs(t, "pg_dump", "pg_dumpall", "psql", "pg_restore")
+		s, err := build(t, configLockWait(t, listener(t), "0s", false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Dump(context.Background(), io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		argv := stubLog(t, "argv.pg_dump")
+		if strings.Contains(argv, "--lock-wait-timeout") {
+			t.Fatalf("pg_dump argv = %q, want --lock-wait-timeout omitted when 0s", argv)
+		}
+	})
+}
+
+func TestPsqlReceivesLockTimeoutOptions(t *testing.T) {
+	const want = "PGOPTIONS=-c lock_timeout=60000 -c statement_timeout=60000"
+	t.Run("units", func(t *testing.T) {
+		stubs(t, "pg_dump", "pg_dumpall", "psql", "pg_restore")
+		stubSet(t, "out.psql", "app\n")
+		s, err := build(t, configLockWait(t, listener(t), "1m", true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := enumerator(t, s).Units(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if env := stubLog(t, "env.psql"); !strings.Contains(env, want) {
+			t.Fatalf("psql env = %q, want %q", env, want)
+		}
+	})
+	t.Run("side by side apply", func(t *testing.T) {
+		stubs(t, "pg_dump", "pg_dumpall", "psql", "pg_restore")
+		s, err := build(t, configLockWait(t, listener(t), "1m", false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.(source.Restorer).Apply(context.Background(), source.ApplyRequest{
+			Mode: source.ApplySideBySide, Label: "20261012T042000Z", Options: jsontext.Value(restoreOptions),
+		}, strings.NewReader("archive-bytes")); err != nil {
+			t.Fatal(err)
+		}
+		if env := stubLog(t, "env.psql"); !strings.Contains(env, want) {
+			t.Fatalf("psql env = %q, want %q", env, want)
+		}
+	})
 }

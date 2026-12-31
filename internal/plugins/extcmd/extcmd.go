@@ -12,6 +12,7 @@ package extcmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -21,7 +22,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/vi-latyshev/go-cluster-backup/internal/plugins/errors"
+	pluginerrors "github.com/vi-latyshev/go-cluster-backup/internal/plugins/errors"
 )
 
 // stderrLimit is how much of a command's stderr is kept for its error text:
@@ -110,8 +111,13 @@ func Run(ctx context.Context, timeout time.Duration, path string, env []string, 
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	err := cmd.Run()
-	if err != nil && ctx.Err() != nil {
-		return out.String(), ctx.Err()
+	if err != nil {
+		if ctx.Err() != nil {
+			return out.String(), ctx.Err()
+		}
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return out.String(), pluginerrors.Transient(fmt.Errorf("%s timed out after %s: %w", path, timeout, err))
+		}
 	}
 	return out.String(), err
 }
@@ -156,6 +162,9 @@ func WaitTCP(ctx context.Context, host, port string, attempts int, interval time
 			return nil
 		}
 		last = err
+		if i+1 == attempts {
+			break
+		}
 		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
